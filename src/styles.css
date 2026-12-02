@@ -80,8 +80,9 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
   font-size: 12px;
 }
 
-.status-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--amber); }
+.status-dot { width: 6px; height: 6px; flex-shrink: 0; border-radius: 50%; background: var(--amber); }
 .status-dot.connected { background: var(--green); box-shadow: 0 0 0 3px rgba(35, 201, 149, 0.1); }
+.room-connection-status { white-space: nowrap; }
 
 .room-code {
   min-height: 30px;
@@ -327,8 +328,7 @@ video { width: 100%; height: 100%; object-fit: contain; background: #050506; }
 .room-buffer-summary span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .media-actions { display: flex !important; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px !important; }
 .voice-control { position: relative; display: flex; align-items: center; gap: 8px; }
-.voice-status { color: var(--muted); font-size: 11px; white-space: nowrap; }
-.voice-status.active { color: var(--green); }
+.voice-status { color: var(--text-secondary); font-size: 11px; }
 .voice-status.error { color: var(--danger); }
 
 .mic-switch {
@@ -453,7 +453,8 @@ dialog form { padding: 24px; display: grid; gap: 18px; }
 @media (max-width: 560px) {
   .topbar { height: 52px; padding: 0 12px; }
   .brand > span:last-child { display: none; }
-  .room-meta > span:not(.status-dot) { display: none; }
+  .room-meta { min-width: 0; }
+  .room-connection-status { overflow: hidden; text-overflow: ellipsis; font-size: 10px; }
   .room-code { margin-left: 2px; }
   .join-view { padding: 32px 18px; }
   .join-copy h1 { font-size: 36px; }
@@ -481,15 +482,11 @@ dialog form { padding: 24px; display: grid; gap: 18px; }
     color: #d8dbe2;
     border: 1px solid rgba(255, 255, 255, 0.1);
     border-radius: 4px;
-    background: rgba(15, 16, 20, 0.78);
-    backdrop-filter: blur(6px);
+    background: rgba(15, 16, 20, 0.86);
     font-size: 9px;
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
   }
-  .mobile-metric.good { color: #72e2bd; }
-  .mobile-metric.fair { color: #ffd36a; }
-  .mobile-metric.poor { color: #ff9a96; }
   .user-metric { max-width: 86px; padding-left: 3px; }
   .user-metric > span:last-child { overflow: hidden; text-overflow: ellipsis; }
   .metric-avatar {
@@ -510,7 +507,8 @@ dialog form { padding: 24px; display: grid; gap: 18px; }
   .media-status-row { max-width: 100%; flex-wrap: wrap; gap: 2px 10px; }
   .media-actions .secondary-button { padding: 0 11px; }
   .voice-control { gap: 5px; }
-  .voice-status, .mic-switch > span:last-child { display: none; }
+  .voice-status { order: 1; flex-basis: 100%; text-align: right; }
+  .mic-switch > span:last-child { display: none; }
   .side-panel { height: 440px; }
 }
 
@@ -708,6 +706,7 @@ dialog { color: var(--text); background: #fff; border-radius: 20px; border-color
 .preset-card strong { display: block; font-size: 13px; }
 .preset-card small { color: var(--muted); font-size: 10px; }
 .notice { padding: 12px 16px; color: var(--accent); background: var(--accent-soft); border-radius: 12px; font-size: 12px; }
+.connection-notice { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .storage-status { display: flex; gap: 13px; align-items: center; padding: 18px 22px; border: 1px solid var(--border); border-radius: 15px; background: #fff; margin-bottom: 22px; color: var(--accent); }
 .storage-status > div { flex: 1; display: grid; gap: 4px; color: var(--text); }
 .storage-status span { color: var(--muted); font-size: 11px; }

@@ -17,7 +17,6 @@ set -- turnserver \
   --use-auth-secret \
   "--static-auth-secret=${TURN_SHARED_SECRET}" \
   "--realm=${TURN_REALM:-sync-watch-room.local}" \
-  --no-tls \
   --no-multicast-peers \
   --no-dynamic-ip-list \
   --no-dynamic-realms \
@@ -28,15 +27,29 @@ set -- turnserver \
   "--max-port=${TURN_MAX_PORT:-49200}" \
   "--max-bps=${TURN_MAX_BPS:-1048576}"
 
+if [ -n "${TURN_TLS_CERT:-}${TURN_TLS_KEY:-}" ]; then
+  if [ ! -r "${TURN_TLS_CERT:-}" ] || [ ! -r "${TURN_TLS_KEY:-}" ]; then
+    echo "TURN/TLS requires a readable TURN_TLS_CERT and TURN_TLS_KEY" >&2
+    exit 1
+  fi
+  set -- "$@" --tls-listening-port=5349 "--cert=${TURN_TLS_CERT}" "--pkey=${TURN_TLS_KEY}"
+else
+  set -- "$@" --no-tls
+fi
+
 if [ -n "${TURN_EXTERNAL_IP:-}" ]; then
   set -- "$@" "--external-ip=${TURN_EXTERNAL_IP}/${relay_ip}"
-elif [ "${TURN_DETECT_EXTERNAL_IP:-false}" = "true" ]; then
-  detected_ip="$(detect-external-ip 2>/dev/null || true)"
-  if [ -n "$detected_ip" ]; then
-    set -- "$@" "--external-ip=${detected_ip}/${relay_ip}"
-  else
-    echo "Unable to detect TURN external IP; using container relay address" >&2
-  fi
+else
+  case "${TURN_DETECT_EXTERNAL_IP:-false}" in
+    true|yes|1)
+      detected_ip="$(detect-external-ip 2>/dev/null || true)"
+      if [ -z "$detected_ip" ]; then
+        echo "Unable to detect TURN external IPv4. Set TURN_EXTERNAL_IP explicitly." >&2
+        exit 1
+      fi
+      set -- "$@" "--external-ip=${detected_ip}/${relay_ip}"
+      ;;
+  esac
 fi
 
 exec "$@"

@@ -6,6 +6,7 @@ project_root=$(dirname "$script_dir")
 env_file="$project_root/.env"
 watch_domain=""
 turn_domain=""
+turn_tls_cert_dir=""
 public_ip=""
 app_port="8088"
 turn_secret=""
@@ -16,14 +17,15 @@ usage() {
 Usage: scripts/setup-env.sh [options]
 
 Options:
-  --domain DOMAIN       Public watch-room domain, for example watch.example.com
-  --turn-domain DOMAIN  Public TURN domain, for example turn.example.com
-  --public-ip IPV4      Server public IPv4; empty enables automatic detection
-  --app-port PORT       Local frontend port used by Nginx (default: 8088)
-  --secret SECRET       Existing TURN shared secret; generated when omitted
-  --output FILE         Output path (default: project .env)
-  --force               Replace an existing output file without confirmation
-  -h, --help            Show this help
+  --domain DOMAIN          Public watch-room domain, for example watch.example.com
+  --turn-domain DOMAIN     Public TURN domain, for example turn.example.com
+  --turn-tls-cert-dir DIR  Host directory containing fullchain.pem and privkey.pem (optional, TCP 443)
+  --public-ip IPV4         Server public IPv4; empty enables automatic detection
+  --app-port PORT          Local frontend port used by Nginx (default: 8088)
+  --secret SECRET          Existing TURN shared secret; generated when omitted
+  --output FILE            Output path (default: project .env)
+  --force                  Replace an existing output file without confirmation
+  -h, --help               Show this help
 EOF
 }
 
@@ -35,6 +37,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --turn-domain)
       turn_domain=${2:-}
+      shift 2
+      ;;
+    --turn-tls-cert-dir)
+      turn_tls_cert_dir=${2:-}
       shift 2
       ;;
     --public-ip)
@@ -107,6 +113,11 @@ case "$watch_domain" in
 esac
 case "$turn_domain" in
   ""|*[!A-Za-z0-9.-]*|.*|*.) echo "Invalid TURN domain: $turn_domain" >&2; exit 1 ;;
+esac
+case "$turn_tls_cert_dir" in
+  *"'"*|*[[:cntrl:]]*) echo "Invalid TURN TLS certificate directory" >&2; exit 1 ;;
+  ""|/*) ;;
+  *) echo "TURN TLS certificate directory must be an absolute path" >&2; exit 1 ;;
 esac
 case "$public_ip" in
   *[!0-9.]*|.*|*.) echo "Invalid public IPv4: $public_ip" >&2; exit 1 ;;
@@ -186,6 +197,11 @@ else
   detect_external_ip="true"
 fi
 
+turn_urls="turn:$turn_domain:3478?transport=udp,turn:$turn_domain:3478?transport=tcp"
+if [ -n "$turn_tls_cert_dir" ]; then
+  turn_urls="$turn_urls,turns:$turn_domain:443?transport=tcp"
+fi
+
 umask 077
 temp_file=$(mktemp "${env_file}.tmp.XXXXXX")
 trap 'rm -f "$temp_file"' EXIT HUP INT TERM
@@ -195,6 +211,7 @@ cat >"$temp_file" <<EOF
 APP_PORT=$app_port
 APP_BIND=127.0.0.1
 VITE_WS_URL=
+RECONNECT_GRACE_MS=12000
 
 ALLOWED_ORIGINS=https://$watch_domain
 ADMIN_TOKEN=$admin_token
@@ -212,7 +229,7 @@ OSS_ACCESS_KEY_SECRET=
 OSS_PUBLIC_URL=
 
 STUN_URLS=stun:$turn_domain:3478
-TURN_URLS=turn:$turn_domain:3478?transport=udp,turn:$turn_domain:3478?transport=tcp
+TURN_URLS=$turn_urls
 TURN_SHARED_SECRET=$turn_secret
 TURN_CREDENTIAL_TTL_SECONDS=3600
 TURN_REALM=$watch_domain
@@ -223,6 +240,7 @@ TURN_EXTERNAL_IP=$public_ip
 TURN_RELAY_IP=
 TURN_DETECT_EXTERNAL_IP=$detect_external_ip
 TURN_MAX_BPS=1048576
+TURN_TLS_CERT_DIR='$turn_tls_cert_dir'
 EOF
 
 mv "$temp_file" "$env_file"
@@ -232,4 +250,4 @@ chmod 600 "$env_file"
 echo "Created $env_file"
 echo "Watch origin: https://$watch_domain"
 echo "TURN endpoint: $turn_domain:3478"
-echo "Next: docker compose up -d --build --wait"
+if [ "$env_file" = "$project_root/.env" ]; then echo "Deploy: sh scripts/deploy.sh"; fi

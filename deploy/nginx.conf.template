@@ -1,3 +1,9 @@
+upstream watch_backend {
+    zone watch_backend 64k;
+    resolver 127.0.0.11 valid=5s ipv6=off;
+    server ${BACKEND_HOST}:${BACKEND_PORT} resolve;
+}
+
 server {
     listen 8080;
     server_name _;
@@ -15,14 +21,14 @@ server {
     }
 
     location = /api/readyz {
-        proxy_pass http://${BACKEND_HOST}:${BACKEND_PORT}/readyz;
+        proxy_pass http://watch_backend/readyz;
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
     }
 
     location /api/ {
-        proxy_pass http://${BACKEND_HOST}:${BACKEND_PORT};
+        proxy_pass http://watch_backend;
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
@@ -30,7 +36,7 @@ server {
     }
 
     location /ws {
-        proxy_pass http://${BACKEND_HOST}:${BACKEND_PORT};
+        proxy_pass http://watch_backend;
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";

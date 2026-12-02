@@ -15,6 +15,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "start": "node server/index.js",
+    "deploy": "sh scripts/deploy.sh",
     "setup:env": "sh scripts/setup-env.sh",
     "test": "node --test server/*.test.js src/*.test.js",
     "check": "npm test && npm run build"

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { WebSocket, WebSocketServer } from "ws";
 import { mediaUrl } from "./catalog.js";
 import { episodeKey } from "./discovery.js";
-import { SYNC_TICK_MS, SYNC_LEASE_MS, SYNC_PROTOCOL, memberSyncIssue, reportedPosition } from "../shared/sync.js";
+import { SYNC_TICK_MS, SYNC_IDLE_TICK_MS, SYNC_LEASE_MS, SYNC_PROTOCOL, SYNC_ISSUE_GRACE_MS, MEMBER_STATUS_UPDATE_MS, MAX_SYNC_DELAY_MS, memberStatusChanged, memberSyncIssue, reportedPosition } from "../shared/sync.js";
 
 function episodeLabel(item) {
   return item?.label || item?.episodeLabel || (item?.title?.includes(" · ") ? item.title.split(" · ").pop() : "正片");
@@ -12,6 +12,7 @@ export function attachRealtimeServer(server, config, logger, createIceServers, c
   const rooms = new Map();
   const selections = new Map();
   const roomWrites = new Map();
+  let closing = false;
   const allowedOrigins = new Set(config.allowedOrigins);
   const wss = new WebSocketServer({
     server,
@@ -124,8 +125,9 @@ export function attachRealtimeServer(server, config, logger, createIceServers, c
   }
 
   function broadcast(room, payload, exceptId = null) {
+    const data = JSON.stringify(payload);
     for (const [clientId, client] of room.clients) {
-      if (clientId !== exceptId) send(client.socket, payload);
+      if (clientId !== exceptId && client.socket.readyState === WebSocket.OPEN) client.socket.send(data);
     }
   }
 
@@ -156,15 +158,34 @@ export function attachRealtimeServer(server, config, logger, createIceServers, c
       playback: client.playback,
       network: client.network,
       voiceEnabled: client.voiceEnabled,
+      voiceId: client.voiceId,
       voiceMuted: client.voiceMuted,
     };
+  }
+
+  function sendJoined(room, session, resumed = false) {
+    send(session.socket, {
+      type: "joined",
+      clientId: session.id,
+      resumeToken: session.resumeToken,
+      resumed,
+      hostId: room.hostId,
+      roomId: room.id,
+      members: [...room.clients.values()].map(publicMember),
+      messages: room.messages,
+      state: syncSnapshot(room),
+      playlist: room.playlist,
+      playlistTitle: room.playlistTitle,
+      mediaPoster: room.state.mediaPoster || "",
+      iceServers: createIceServers(session.id),
+    });
   }
 
   function sanitizeMemberStatus(message) {
     const playback = message.playback || {};
     const network = message.network || {};
-    const latency = Number(network.latencyMs);
-    const packetLoss = Number(network.packetLoss);
+    const latency = network.latencyMs ?? NaN;
+    const packetLoss = network.packetLoss ?? NaN;
     const connectionStates = new Set(["new", "connecting", "connected", "disconnected", "failed", "closed"]);
     const connectionPaths = new Set(["checking", "direct", "relay"]);
 
@@ -207,6 +228,10 @@ export function attachRealtimeServer(server, config, logger, createIceServers, c
     return state;
   }
 
+  function syncSnapshot(room, state = currentState(room)) {
+    return { ...state, syncWaiting: Boolean(room.syncWaiting), syncReason: room.syncReason || "", validUntil: state.serverTime + SYNC_LEASE_MS };
+  }
+
   function rebaseRoomState(room) {
     const state = currentState(room);
     room.state = {
@@ -227,18 +252,21 @@ export function attachRealtimeServer(server, config, logger, createIceServers, c
     const state = currentState(room);
     if (state.paused && !resume) return;
     if (room.syncWaiting && state.paused && automatic) return;
-    const positions = [...room.clients.values()].filter((client) => client.playback?.mediaUrl === state.mediaUrl && client.playback.sequence === room.sequence)
+    const positions = [...room.clients.values()].filter((client) => client.playback?.mediaUrl === state.mediaUrl
+      && client.playback.sequence === room.sequence && state.serverTime - client.playback.sampledAt <= MAX_SYNC_DELAY_MS)
       .map((client) => reportedPosition(client.playback, state.serverTime));
     const position = Math.max(0, Math.min(state.position, ...positions));
     room.sequence += 1;
     room.syncWaiting = automatic;
+    room.syncReason = reason;
     room.state = { ...room.state, paused: true, position, executeAt: state.serverTime };
     broadcast(room, { type: "sync-command", command: { ...room.state, id: randomUUID(), sequence: room.sequence, resumePlay: automatic, requireHostResume: !automatic, syncReason: reason } });
     persistRoom(room);
   }
 
   function promoteNextHost(room) {
-    room.hostId = room.clients.keys().next().value || null;
+    const online = [...room.clients.values()].find((client) => client.socket.readyState === WebSocket.OPEN);
+    room.hostId = online?.id || room.clients.keys().next().value || null;
     if (!room.hostId) return;
     const state = rebaseRoomState(room);
     const nextHost = room.clients.get(room.hostId);
@@ -254,10 +282,29 @@ export function attachRealtimeServer(server, config, logger, createIceServers, c
     return String(value || "游客").trim().slice(0, 20) || "游客";
   }
 
+  function clearMembership(session) {
+    clearTimeout(session.disconnectTimer);
+    session.disconnectTimer = null;
+    session.pendingSignals.length = 0;
+    session.resumeToken = null;
+    session.id = null;
+    session.roomId = null;
+    session.playback = null;
+    session.network = null;
+    session.statusAt = 0;
+    session.statusPublishedAt = 0;
+    session.syncIssueSince = null;
+    session.syncIssueSequence = null;
+    session.voiceEnabled = false;
+    session.voiceId = null;
+    session.voiceMuted = false;
+    session.historySavedAt = 0;
+  }
+
   function leaveRoom(session) {
     if (!session.roomId || !session.id) return;
     const room = rooms.get(session.roomId);
-    if (!room || !room.clients.has(session.id)) return;
+    if (room?.clients.get(session.id) !== session) return;
     saveHistory(session, true);
 
     if (room.clients.size > 1) pauseForSync(room, "成员离线，已暂停；确认后可继续", true, false);
@@ -273,8 +320,7 @@ export function attachRealtimeServer(server, config, logger, createIceServers, c
       persistRoom(room);
       rooms.delete(room.id);
     }
-    session.id = null;
-    session.roomId = null;
+    clearMembership(session);
   }
 
   function saveHistory(session, force = false) {
@@ -335,30 +381,36 @@ export function attachRealtimeServer(server, config, logger, createIceServers, c
       });
       room.playlist[room.state.playlistIndex] = { ...room.playlist[room.state.playlistIndex], url: matched.url };
     }
-    const resumePlay = !room.state.paused;
+    const resumePlay = !room.state.paused || room.syncWaiting === true;
     room.sequence += 1;
+    room.syncWaiting = resumePlay;
+    room.syncReason = resumePlay ? "等待新线路缓冲" : "";
     room.state = { ...room.state, mediaUrl: matched.url, lineLabel: line.name, paused: true, position: Math.max(0, Math.min(604800, Number(position) || 0)), executeAt: Date.now() + 350 };
     broadcast(room, { type: "playlist", items: room.playlist, title: room.playlistTitle });
-    broadcast(room, { type: "sync-command", command: { ...currentState(room), id: randomUUID(), resumePlay, lineLabel: line.name } });
+    broadcast(room, { type: "sync-command", command: { ...currentState(room), id: randomUUID(), resumePlay, syncReason: room.syncReason } });
     persistRoom(room);
     for (const client of room.clients.values()) saveHistory(client, true);
   }
 
   wss.on("connection", (socket, request) => {
     socket.sessionKey = accounts.sessionKey(request);
-    socket.isAlive = true;
+    socket.missedPongs = 0;
     socket.on("pong", () => {
-      socket.isAlive = true;
+      socket.missedPongs = 0;
     });
 
-    const session = {
+    let session = {
       socket,
       id: null,
       roomId: null,
+      resumeToken: null,
+      disconnectTimer: null,
+      pendingSignals: [],
       name: null,
       playback: null,
       network: null,
       voiceEnabled: false,
+      voiceId: null,
       voiceMuted: false,
       user: null,
       historySavedAt: 0,
@@ -366,6 +418,7 @@ export function attachRealtimeServer(server, config, logger, createIceServers, c
     };
 
     socket.on("message", async (buffer) => {
+      if (closing || session.socket !== socket) return;
       let message;
       try {
         message = JSON.parse(buffer.toString());
@@ -386,15 +439,19 @@ export function attachRealtimeServer(server, config, logger, createIceServers, c
       }
 
       if (message.type === "join") {
-        const version = ++session.joinVersion;
+        const joiningSession = session;
+        const version = ++joiningSession.joinVersion;
+        const stillJoining = () => joiningSession === session && version === session.joinVersion
+          && session.socket === socket && !closing && socket.readyState === WebSocket.OPEN;
+        let user;
         try {
-          session.user = await accounts.getUser(request);
+          user = await accounts.getUser(request);
         } catch {
-          send(socket, { type: "join-error", error: "账户服务暂时不可用，请稍后再试" });
+          if (stillJoining()) send(socket, { type: "join-error", code: 503, error: "账户服务暂时不可用，请稍后再试" });
           return;
         }
-        if (version !== session.joinVersion || socket.readyState !== WebSocket.OPEN) return;
-        if (!session.user) {
+        if (!stillJoining()) return;
+        if (!user) {
           send(socket, { type: "join-error", code: 401, error: "登录后即可开房，并保存观看进度" });
           return;
         }
@@ -402,55 +459,57 @@ export function attachRealtimeServer(server, config, logger, createIceServers, c
           send(socket, { type: "join-error", code: 426, error: "同步机制已升级，请刷新页面后重新加入房间" });
           return;
         }
-        leaveRoom(session);
         const roomId = sanitizeRoomId(message.roomId);
         if (!roomId) return;
 
-        let room;
+        let room = rooms.get(roomId);
+        if (room && message.reconnect === true && typeof message.resumeToken === "string" && message.resumeToken) {
+          const previous = [...room.clients.values()].find((client) => client.resumeToken === message.resumeToken
+            && client.user.id === user.id && client.socket.sessionKey === socket.sessionKey);
+          if (previous) {
+            if (session !== previous) leaveRoom(session);
+            const previousSocket = previous.socket;
+            session = previous;
+            session.socket = socket;
+            clearTimeout(session.disconnectTimer);
+            session.disconnectTimer = null;
+            sendJoined(room, session, true);
+            for (const signal of session.pendingSignals.splice(0)) {
+              if (session.voiceEnabled && room.clients.get(signal.from)?.voiceEnabled) send(socket, signal);
+            }
+            if (previousSocket !== socket) previousSocket.close(1000, "Connection resumed");
+            return;
+          }
+        }
+
+        leaveRoom(session);
         try {
           if (!rooms.has(roomId)) {
             await roomWrites.get(roomId);
             const saved = await accounts.room(roomId);
-            if (saved) rooms.set(roomId, { ...saved, hostId: null, clients: new Map(), lineChoices: new Map(), state: { ...saved.state, paused: true, executeAt: Date.now() } });
-            else if (message.reconnect) {
+            if (!stillJoining()) return;
+            if (saved && !rooms.has(roomId)) rooms.set(roomId, { ...saved, hostId: null, clients: new Map(), lineChoices: new Map(), state: { ...saved.state, paused: true, executeAt: Date.now() } });
+            else if (!rooms.has(roomId) && message.reconnect) {
               send(socket, { type: "join-error", code: 410, error: "这个房间已经结束，请重新开房" });
               return;
             }
           }
-          if (version !== session.joinVersion || socket.readyState !== WebSocket.OPEN) return;
           room = rooms.get(roomId) || createRoom(roomId, String(message.resourceId || ""), message.media, message);
         } catch {
           send(socket, { type: "join-error", error: "片源地址无效，请重新选择资源" });
           return;
         }
+        session.user = user;
         session.id = randomUUID();
+        session.resumeToken = randomUUID();
         session.roomId = roomId;
         session.name = sanitizeName(message.name);
         room.clients.set(session.id, session);
         if (!room.hostId) room.hostId = session.id;
         if (!room.state.paused) pauseForSync(room, "等待新成员对齐");
 
-        send(socket, {
-          type: "joined",
-          clientId: session.id,
-          hostId: room.hostId,
-          roomId,
-          members: [...room.clients.values()].map(publicMember),
-          messages: room.messages,
-          state: currentState(room),
-          playlist: room.playlist,
-          playlistTitle: room.playlistTitle,
-          mediaPoster: room.state.mediaPoster || "",
-          iceServers: createIceServers(session.id),
-        });
-        for (const [clientId, client] of room.clients) {
-          if (clientId === session.id) continue;
-          send(client.socket, {
-            type: "peer-joined",
-            peer: publicMember(session),
-            iceServers: createIceServers(clientId),
-          });
-        }
+        sendJoined(room, session);
+        broadcast(room, { type: "peer-joined", peer: publicMember(session) }, session.id);
         appendSystemMessage(room, `${session.name}加入了房间`);
         saveHistory(session, true);
         return;
@@ -459,9 +518,21 @@ export function attachRealtimeServer(server, config, logger, createIceServers, c
       const room = rooms.get(session.roomId);
       if (!room || !session.id) return;
 
+      if (message.type === "leave") {
+        leaveRoom(session);
+        return;
+      }
+
+      if (message.type === "ice-servers") {
+        if (typeof message.requestId === "string" && message.requestId.length <= 64) {
+          send(socket, { type: "ice-servers", requestId: message.requestId, iceServers: createIceServers(session.id) });
+        }
+        return;
+      }
+
       if (message.type === "sync-hold") {
         pauseForSync(room, "等待全员同步");
-        send(socket, { type: "sync-state", state: { ...currentState(room), syncWaiting: room.syncWaiting, validUntil: Date.now() + SYNC_LEASE_MS }, hostId: room.hostId });
+        send(socket, { type: "sync-state", state: syncSnapshot(room), hostId: room.hostId });
         return;
       }
 
@@ -479,7 +550,13 @@ export function attachRealtimeServer(server, config, logger, createIceServers, c
 
       if (message.type === "signal") {
         const target = room.clients.get(message.target);
-        if (target) send(target.socket, { type: "signal", from: session.id, data: message.data });
+        if (!session.voiceEnabled || !target?.voiceEnabled || target === session) return;
+        const signal = { type: "signal", from: session.id, data: message.data };
+        if (target.socket.readyState === WebSocket.OPEN) send(target.socket, signal);
+        else {
+          if (target.pendingSignals.length >= 32) target.pendingSignals.shift();
+          target.pendingSignals.push(signal);
+        }
         return;
       }
 
@@ -513,6 +590,7 @@ export function attachRealtimeServer(server, config, logger, createIceServers, c
         }
         room.sequence = command.sequence;
         room.syncWaiting = false;
+        room.syncReason = "";
         if (command.playlistIndex < 0 && command.mediaUrl && command.mediaUrl !== room.state.mediaUrl) {
           room.historyContext = { title: String(command.mediaTitle || "未命名视频").slice(0, 120), poster: "" };
           room.collectionItems = [];
@@ -560,22 +638,30 @@ export function attachRealtimeServer(server, config, logger, createIceServers, c
 
       if (message.type === "member-status") {
         const status = sanitizeMemberStatus(message);
+        const now = Date.now();
+        const publish = now - (session.statusPublishedAt || 0) >= MEMBER_STATUS_UPDATE_MS || memberStatusChanged(session, status);
         session.playback = status.playback;
         session.network = status.network;
-        session.statusAt = Date.now();
+        session.statusAt = now;
         saveHistory(session);
-        broadcast(room, { type: "member-status", peerId: session.id, ...status }, session.id);
+        if (publish) {
+          session.statusPublishedAt = now;
+          broadcast(room, { type: "member-status", peerId: session.id, ...status }, session.id);
+        }
         return;
       }
 
       if (message.type === "voice-state") {
         const wasEnabled = session.voiceEnabled;
         session.voiceEnabled = Boolean(message.enabled);
+        if (session.voiceEnabled && !wasEnabled) session.voiceId = randomUUID();
+        if (!session.voiceEnabled) session.voiceId = null;
         session.voiceMuted = session.voiceEnabled && Boolean(message.muted);
         broadcast(room, {
           type: "voice-state",
           peerId: session.id,
           enabled: session.voiceEnabled,
+          voiceId: session.voiceId,
           muted: session.voiceMuted,
         });
         if (wasEnabled !== session.voiceEnabled) appendVoiceEvent(room, session, session.voiceEnabled);
@@ -585,20 +671,45 @@ export function attachRealtimeServer(server, config, logger, createIceServers, c
     socket.on("error", (error) => {
       logger.warn("WebSocket client error", { error: error.message, remoteAddress: request.socket.remoteAddress });
     });
-    socket.on("close", () => leaveRoom(session));
+    socket.on("close", () => {
+      if (closing || session.socket !== socket || !session.id) return;
+      const room = rooms.get(session.roomId);
+      if (!room) return;
+      saveHistory(session, true);
+      pauseForSync(room, "等待成员重新连接");
+      session.disconnectTimer = setTimeout(() => leaveRoom(session), config.reconnectGraceMs);
+      session.disconnectTimer.unref();
+    });
   });
 
   wss.on("error", (error) => logger.error("WebSocket server error", { error: error.message }));
 
+  const idleSyncTicks = Math.ceil(SYNC_IDLE_TICK_MS / SYNC_TICK_MS);
+  let syncTick = 0;
   const syncInterval = setInterval(() => {
+    syncTick += 1;
     for (const room of rooms.values()) {
       if (!room.clients.size || !room.state.mediaUrl) continue;
-      const state = currentState(room);
-      if (!state.paused && Date.now() > room.state.executeAt + 200) {
-        const issue = [...room.clients.values()].map((client) => memberSyncIssue(client, state, Date.now())).find(Boolean);
-        if (issue) pauseForSync(room, issue);
+      if (room.state.paused && !room.syncWaiting && syncTick - (room.lastSyncTick ?? 0) < idleSyncTicks) continue;
+      let state = currentState(room);
+      const now = state.serverTime;
+      if (!state.paused && now > room.state.executeAt + 200) {
+        for (const client of room.clients.values()) {
+          const issue = memberSyncIssue(client, state, now);
+          if (!issue || client.syncIssueSequence !== state.sequence) {
+            client.syncIssueSequence = state.sequence;
+            client.syncIssueSince = null;
+          }
+          if (!issue) continue;
+          client.syncIssueSince ??= now;
+          if (now - client.syncIssueSince < SYNC_ISSUE_GRACE_MS) continue;
+          pauseForSync(room, issue);
+          state = currentState(room);
+          break;
+        }
       }
-      broadcast(room, { type: "sync-state", state: { ...currentState(room), syncWaiting: room.syncWaiting, validUntil: Date.now() + SYNC_LEASE_MS }, hostId: room.hostId });
+      room.lastSyncTick = syncTick;
+      broadcast(room, { type: "sync-state", state: syncSnapshot(room, state), hostId: room.hostId });
     }
   }, SYNC_TICK_MS);
   syncInterval.unref();
@@ -606,11 +717,11 @@ export function attachRealtimeServer(server, config, logger, createIceServers, c
   const heartbeatInterval = setInterval(() => {
     for (const room of rooms.values()) if (room.clients.size) persistRoom(room);
     for (const socket of wss.clients) {
-      if (!socket.isAlive) {
+      if (socket.missedPongs >= 2) {
         socket.terminate();
         continue;
       }
-      socket.isAlive = false;
+      socket.missedPongs += 1;
       socket.ping();
     }
   }, config.heartbeatIntervalMs);
@@ -637,8 +748,7 @@ export function attachRealtimeServer(server, config, logger, createIceServers, c
       saveHistory(client, true);
       send(client.socket, { type: "room-closed" });
       client.socket.close(1000, "Room closed by admin");
-      client.roomId = null;
-      client.id = null;
+      clearMembership(client);
     }
     rooms.delete(id);
     persistRoom(room, true);
@@ -647,6 +757,9 @@ export function attachRealtimeServer(server, config, logger, createIceServers, c
 
   function endSession(key) {
     if (!key) return;
+    for (const room of rooms.values()) {
+      for (const client of room.clients.values()) if (client.socket.sessionKey === key) leaveRoom(client);
+    }
     for (const socket of wss.clients) if (socket.sessionKey === key) {
       send(socket, { type: "account-logout" });
       socket.close(4001, "Signed out");
@@ -658,7 +771,12 @@ export function attachRealtimeServer(server, config, logger, createIceServers, c
   }
 
   async function close() {
-    for (const room of rooms.values()) { room.persistedSignature = ""; persistRoom(room); }
+    closing = true;
+    for (const room of rooms.values()) {
+      for (const client of room.clients.values()) clearTimeout(client.disconnectTimer);
+      room.persistedSignature = "";
+      persistRoom(room);
+    }
     clearInterval(heartbeatInterval);
     clearInterval(syncInterval);
     if (wss.clients.size === 0) {

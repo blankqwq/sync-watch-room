@@ -70,6 +70,7 @@ export function loadConfig(env = process.env) {
     serveStatic: readBoolean(env, "SERVE_STATIC", true),
     distDir: env.DIST_DIR || join(projectRoot, "dist"),
     heartbeatIntervalMs: readInteger(env, "HEARTBEAT_INTERVAL_MS", 5000, { min: 1000, max: 60000 }),
+    reconnectGraceMs: readInteger(env, "RECONNECT_GRACE_MS", 12000, { min: 1000, max: 60000 }),
     shutdownTimeoutMs: readInteger(env, "SHUTDOWN_TIMEOUT_MS", 10000, { min: 1000, max: 60000 }),
     maxPayloadBytes: readInteger(env, "WS_MAX_PAYLOAD_BYTES", 65536, { min: 1024, max: 1048576 }),
     allowedOrigins: readList(env, "ALLOWED_ORIGINS"),

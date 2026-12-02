@@ -40,7 +40,7 @@ This image is the default project identity, used in the application header, brow
 ┌──────────────┐        WebSocket        ┌──────────────────┐
 │   Browser A  │ ◀────────────────────▶ │  Node.js server  │
 └──────┬───────┘                         └──────────────────┘
-       │  WebRTC DataChannel + voice              ▲
+       │  WebRTC voice (when both opt in)         ▲
        ▼                                           │
 ┌──────────────┐                                   │
 │   Browser B  │ ──────────────────────────────────┘
@@ -52,15 +52,14 @@ This image is the default project identity, used in the application header, brow
 └──────────────┘
 ```
 
-- **WebSocket** owns recoverable room state, chat, heartbeat, host election, and WebRTC signaling.
-- **WebRTC DataChannel** carries typing events and peer latency measurements. Playback commands use the authoritative WebSocket channel.
-- **WebRTC audio tracks** provide peer-to-peer voice communication.
+- **WebSocket** carries authoritative playback commands, room state, chat, typing, heartbeat, host election, and voice signaling.
+- **WebRTC audio tracks** connect members who have both joined voice.
 - **OSS/CDN** stores and distributes video files. Video bytes are not sent through the room server.
 
 ## Requirements
 
 - Node.js 20.19 or newer
-- A modern browser with WebSocket, WebRTC, Web Audio, and MediaSource support
+- A modern browser with WebSocket and video playback. Voice also requires WebRTC and Web Audio.
 - HTTPS in production for microphone access and secure WebSocket connections
 
 ## Quick Start
@@ -92,6 +91,7 @@ During development:
 | `npm run dev:web` | Start only the Vite frontend |
 | `npm run dev:server` | Start only the Node.js server with file watching |
 | `npm run build` | Build the Vue application into `dist/` |
+| `npm run deploy` | Build and start Docker Compose using the existing `.env` |
 | `npm run preview` | Preview the production frontend build |
 | `npm start` | Serve `dist/` and WebSocket connections from Node.js |
 | `npm test` | Run server and HLS availability tests |
@@ -136,11 +136,12 @@ Magnet links and ordinary BitTorrent peers are not played directly. A production
 
 Host actions carry an `executeAt` timestamp and are sent before their execution time. Clients execute against a calibrated server clock instead of reacting immediately when a message arrives.
 
-- The server distributes authoritative playback state every 50ms; playback control does not depend on a P2P connection.
-- Small drift is corrected with brief playback-rate changes. Drift above 150ms pauses the room to align positions; starts require every member to acknowledge the same sequence and align within 80ms.
-- Buffer loss, stale progress reports, or signaling latency above 150ms pause the room. A browser stops locally when its 300ms synchronization lease expires, rather than continuing alone.
+- The server distributes playback state every 100ms during playback and synchronization recovery, and every 300ms while idle. Commands and member readiness changes are sent immediately.
+- A room that is already aligned can start with one command. The execution lead time starts at 180ms and scales with signaling RTT.
+- Small drift is corrected with playback-rate changes of up to 4%. Starts require each member to acknowledge the same sequence and align within 80ms.
+- The server pauses the room when a member stays out of sync for 600ms, including persistent buffering, drift above 600ms, or stale status. A browser pauses locally when its one-second synchronization lease expires.
 - Every member needs at least 1.5 seconds of playable buffer before a shared start. Returning from a disconnected or hidden page requires synchronization again. [Background browser timers can be throttled](https://developer.chrome.com/blog/timer-throttling-in-chrome-88/), so hidden pages pause shared playback.
-- A member connection closing pauses the room and requires host confirmation to continue; remaining clients do not automatically resume alone.
+- A member connection closing pauses playback. A short reconnect can resume the same member and synchronize playback. If the member leaves, the host confirms before playback resumes.
 
 The target is playback drift below one second; poor connectivity is handled by pausing and waiting. A fully disconnected or suspended device cannot receive new frames or seek commands, so continuous playback is not promised in that state.
 
@@ -150,7 +151,7 @@ The controls below the player offer the actual quality variants provided by an H
 
 ## Voice Processing
 
-Voice uses WebRTC audio tracks. The microphone settings include:
+Voice uses WebRTC between members who join it. Watching, chat, and typing share the WebSocket. The microphone settings include:
 
 - RNNoise-based real-time noise suppression
 - A true noise-suppression on/off switch
@@ -164,9 +165,7 @@ Direct peer connections do not send voice through the room server. When direct c
 The repository includes separate production services for the Vue frontend, Node.js signaling backend, PostgreSQL database, and coturn relay, plus an Nginx WebSocket reverse proxy, health checks, graceful shutdown, and a Docker Compose definition.
 
 ```bash
-npm run setup:env
-# Review the generated domain, public IP, and TURN settings before exposing the service.
-docker compose up --build -d
+npm run deploy
 ```
 
 Open `http://localhost:8088`. Put an HTTPS load balancer or reverse proxy in front of this endpoint in production. See the [deployment guide](./docs/deployment.md) for environment variables, standalone deployment, health endpoints, upgrades, and scaling limits.

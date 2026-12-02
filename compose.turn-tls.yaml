@@ -1,0 +1,14 @@
+services:
+  turn:
+    environment:
+      TURN_TLS_CERT: /etc/turn/tls/fullchain.pem
+      TURN_TLS_KEY: /etc/turn/tls/privkey.pem
+    ports:
+      - "${TURN_TLS_BIND:-0.0.0.0}:${TURN_TLS_PORT:-443}:5349/tcp"
+    volumes:
+      - type: bind
+        source: ${TURN_TLS_CERT_DIR:?Set TURN_TLS_CERT_DIR to the host TURN certificate directory}
+        target: /etc/turn/tls
+        read_only: true
+        bind:
+          create_host_path: false

@@ -48,6 +48,7 @@ const {
   chatText,
   clientId,
   connected,
+  connectionError,
   connectionLabel,
   copyRoomLink,
   currentTime,
@@ -65,6 +66,9 @@ const {
   joinName,
   joinRoom,
   joinRoomId,
+  leaveRoom,
+  retryAvailable,
+  retryConnection,
   selectedResource,
   joining,
   requiresLogin,
@@ -350,6 +354,8 @@ watch(accountSignedOut, (value) => {
   accountSignedOut.value = false;
 });
 const currentMember = computed(() => memberList.value.find((member) => member.id === clientId.value));
+const voiceMemberCount = computed(() => memberList.value.filter((member) => member.voiceEnabled).length);
+const playButtonLabel = computed(() => waitingForPeers.value ? roomHealth.value.label : playerPaused.value ? "播放" : "暂停");
 const mobileBufferLabel = computed(() => {
   const playback = currentMember.value?.playback;
   if (!playback || playback.mediaUrl !== mediaUrl.value) return "缓存 --";
@@ -424,13 +430,13 @@ watch(
         <span class="brand-name">{{ siteSettings.name }} <small>WATCH TOGETHER</small></span>
       </a>
       <div v-if="joined" class="room-meta">
-        <span class="status-dot" :class="{ connected }"></span>
-        <span>{{ connectionLabel }}</span>
+        <span class="status-dot" :class="{ connected }" aria-hidden="true"></span>
+        <span class="room-connection-status" role="status">房间{{ connectionLabel }}</span>
         <button class="room-code" type="button" title="复制房间链接" @click="copyRoomLink">
           <Copy :size="13" />
           <span>房间 {{ roomId }}</span>
         </button>
-        <a class="room-home-link" href="/">返回资源库</a>
+        <a class="room-home-link" href="/" @click.left.exact.prevent="leaveRoom">返回资源库</a>
       </div>
       <div v-else class="topbar-actions"><template v-if="account"><span class="account-name"><UserRound :size="15" />{{ account.name }}</span><button class="text-button" type="button" @click="logout">退出</button></template><button v-else class="secondary-button icon-text" type="button" @click="pendingJoin = false; accountDialog.open()"><UserRound :size="15" />登录</button><button class="text-button" type="button" @click="toggleAdmin">{{ adminOpen ? '返回首页' : '管理后台' }}</button></div>
     </header>
@@ -448,7 +454,7 @@ watch(
         </div>
         <RecommendationBanner v-if="homeTab !== 'history' && recommendationItems.length" :items="recommendationItems" :disabled="joining || checkingResource" @select="selectRecommendation" />
         <p v-if="resourceError" class="admin-error" role="alert">{{ resourceError }}</p>
-        <p v-if="checkingResource" class="notice" role="status">正在检查播放线路…</p><p v-if="toastVisible" class="notice" role="status">{{ toast }}</p>
+        <p v-if="checkingResource" class="notice" role="status">正在检查播放线路…</p><p v-if="connectionError || toastVisible" class="notice" role="status">{{ connectionError || toast }}</p>
         <template v-if="homeTab === 'resources'">
           <div class="library-toolbar"><input v-model="libraryKeyword" type="search" placeholder="搜索影片或剧集" aria-label="搜索资源库" /><button class="icon-button" type="button" :aria-label="libraryLayout === 'grid' ? '列表视图' : '卡片视图'" @click="libraryLayout = libraryLayout === 'grid' ? 'list' : 'grid'"><List v-if="libraryLayout === 'grid'" :size="17" /><LayoutGrid v-else :size="17" /></button><button class="icon-button" type="button" aria-label="刷新资源" @click="loadResources"><Download :size="17" /></button></div>
           <div v-if="!resources.length" class="empty-state"><Film :size="32" /><h2>暂无资源</h2><p>管理员添加资源后会显示在这里。</p></div>
@@ -474,6 +480,10 @@ watch(
 
     <section v-if="joined" class="room-view">
       <div class="watch-stage">
+        <div v-if="connectionError" class="notice connection-notice">
+          <span role="status">{{ connectionError }}</span>
+          <button v-if="retryAvailable" type="button" class="secondary-button" @click="retryConnection">重新连接</button>
+        </div>
         <div ref="videoFrame" class="video-frame">
           <video
             ref="videoElement"
@@ -489,7 +499,6 @@ watch(
             @playing="handlePlaybackReady"
             @waiting="handlePlaybackBuffering"
             @seeked="handlePlaybackReady"
-            @stalled="handlePlaybackBuffering"
             @play="updatePlayerState"
             @pause="updatePlayerState"
             @ended="handlePlaybackEnded"
@@ -509,9 +518,6 @@ watch(
             <span class="mobile-metric" title="房间人数">
               <Users :size="11" />{{ memberList.length }}
             </span>
-            <span class="mobile-metric" :class="networkTone(currentMember)" title="当前延迟">
-              <Wifi :size="11" />{{ networkLabel(currentMember) }}
-            </span>
             <span class="mobile-metric" title="当前缓存">
               <Download :size="11" />{{ mobileBufferLabel }}
             </span>
@@ -524,8 +530,8 @@ watch(
             class="icon-button"
             type="button"
             :disabled="!canControl"
-            :title="waitingForPeers ? '等待缓冲' : playerPaused ? '播放' : '暂停'"
-            :aria-label="waitingForPeers ? '等待缓冲' : playerPaused ? '播放' : '暂停'"
+            :title="playButtonLabel"
+            :aria-label="playButtonLabel"
             @click="togglePlay"
           >
             <LoaderCircle v-if="waitingForPeers" class="spin" :size="17" />
@@ -558,8 +564,8 @@ watch(
 
         <div class="media-bar">
           <div class="media-actions">
+            <span v-if="voiceJoined || voiceStarting || voiceError" class="voice-status" :class="{ error: voiceError }" role="status">{{ voiceStatus }}</span>
             <div class="voice-control">
-              <span class="voice-status" :class="{ active: voiceJoined && !voiceError, error: voiceError }">{{ voiceStatus }}</span>
               <label v-if="voiceJoined" class="mic-switch">
                 <input type="checkbox" :checked="!voiceMuted" @change="toggleMicrophone" />
                 <span class="switch-track" aria-hidden="true"></span>
@@ -615,7 +621,7 @@ watch(
         </div>
 
         <div v-show="activeTab === 'chat'" class="tab-panel active">
-          <div ref="messagesContainer" class="messages">
+          <div ref="messagesContainer" v-memo="[messages, messages.length, clientId]" class="messages">
             <article
               v-for="message in messages"
               :key="message.id"
@@ -642,7 +648,7 @@ watch(
           </form>
         </div>
 
-        <div v-show="activeTab === 'members'" class="tab-panel active members">
+        <div v-if="activeTab === 'members'" class="tab-panel active members">
           <div>
             <div v-for="member in memberList" :key="member.id" class="member">
               <span class="avatar">{{ member.name.slice(0, 1).toUpperCase() }}</span>
@@ -651,15 +657,17 @@ watch(
                   <span class="member-name">{{ member.id === clientId ? `${member.name}（你）` : member.name }}</span>
                   <span v-if="member.id === hostId" class="host-badge">房主</span>
                   <span v-if="member.voiceEnabled" class="voice-badge" :class="{ muted: member.voiceMuted }">
-                    {{ member.voiceMuted ? "已静音" : "语音中" }}
+                    {{ member.voiceMuted ? "已静音" : "已加入语音" }}
                   </span>
                 </div>
                 <div class="member-metrics">
                   <span>{{ playbackLabel(member) }}</span>
-                  <span class="network-metric" :class="networkTone(member)">
-                    <Wifi :size="11" />{{ networkLabel(member) }}
-                  </span>
-                  <span v-if="member.network?.packetLoss >= 1">丢包 {{ Math.round(member.network.packetLoss) }}%</span>
+                  <template v-if="voiceJoined && member.voiceEnabled && voiceMemberCount > 1">
+                    <span class="network-metric" :class="networkTone(member)">
+                      <Mic :size="11" />语音 {{ networkLabel(member) }}
+                    </span>
+                    <span v-if="member.network?.packetLoss >= 1">语音丢包 {{ Math.round(member.network.packetLoss) }}%</span>
+                  </template>
                 </div>
                 <div v-if="mediaUrl" class="buffer-meter" aria-hidden="true">
                   <span :style="{ width: `${bufferBarValue(member)}%` }"></span>

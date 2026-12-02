@@ -10,7 +10,7 @@ import { WebSocket } from "ws";
 import { createApplication } from "./app.js";
 import { loadConfig, loadEnvironment } from "./config.js";
 import { episodeKey } from "./discovery.js";
-import { SYNC_TICK_MS, SYNC_PROTOCOL } from "../shared/sync.js";
+import { SYNC_TICK_MS, SYNC_IDLE_TICK_MS, SYNC_PROTOCOL, SYNC_LEASE_MS, SYNC_ISSUE_GRACE_MS, MAX_SYNC_RTT_MS, MEMBER_STATUS_UPDATE_MS } from "../shared/sync.js";
 
 loadEnvironment();
 const logger = { info() {}, warn() {}, error() {} };
@@ -54,12 +54,12 @@ async function register(server) {
   return { username, user: response.data.user, cookie: response.headers.get("set-cookie").split(";")[0] };
 }
 
-function message(socket, type) {
+function message(socket, type, matches = () => true) {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => { socket.off("message", handler); reject(new Error(`Missing ${type} message`)); }, 5000);
     const handler = (data) => {
       const value = JSON.parse(data);
-      if (value.type === type) { clearTimeout(timer); socket.off("message", handler); resolve(value); }
+      if (value.type === type && matches(value)) { clearTimeout(timer); socket.off("message", handler); resolve(value); }
     };
     socket.on("message", handler);
   });
@@ -71,6 +71,18 @@ async function enter(server, cookie, selection, type = "joined") {
   const response = message(socket, type);
   socket.send(JSON.stringify({ type: "join", syncProtocol: SYNC_PROTOCOL, name: "Viewer", ...selection }));
   return { socket, response: await response };
+}
+
+function clockPong(socket) {
+  const response = message(socket, "clock-pong");
+  socket.send(JSON.stringify({ type: "clock-ping" }));
+  return response;
+}
+
+function setVoice({ socket, response: joined }, enabled, muted = false) {
+  const response = message(socket, "voice-state", (update) => update.peerId === joined.clientId);
+  socket.send(JSON.stringify({ type: "voice-state", enabled, muted }));
+  return response;
 }
 
 test("PostgreSQL preserves migrated resources, sessions, rooms and private viewing progress after restart", async (context) => {
@@ -109,6 +121,170 @@ test("PostgreSQL preserves migrated resources, sessions, rooms and private viewi
   assert.equal((await request(server, "/api/account", { cookie: owner.cookie })).data.user, null);
 });
 
+test("a short WebSocket reconnect preserves the host, voice state and peer signaling", async (context) => {
+  const server = await fixture(context, {
+    TURN_URLS: "turn:turn.example.com:3478?transport=udp",
+    TURN_SHARED_SECRET: randomUUID(),
+  });
+  const owner = await register(server);
+  const guest = await register(server);
+  const roomId = "REJOIN";
+  const host = await enter(server, owner.cookie, { roomId });
+  const peerJoined = message(host.socket, "peer-joined");
+  const follower = await enter(server, guest.cookie, { roomId });
+  const { clientId, resumeToken } = host.response;
+  assert.ok(resumeToken);
+  const peer = await peerJoined;
+  assert.equal(peer.peer.id, follower.response.clientId);
+  assert.equal(peer.iceServers, undefined);
+  assert.ok(follower.response.members.every((member) => !Object.hasOwn(member, "resumeToken")));
+
+  const voice = await setVoice(host, true, true);
+  await setVoice(follower, true);
+  assert.ok(voice.voiceId);
+
+  const peerChanges = [];
+  follower.socket.on("message", (data) => {
+    const payload = JSON.parse(data);
+    if (["peer-left", "peer-joined", "host-changed"].includes(payload.type)) peerChanges.push(payload.type);
+  });
+  const closed = once(host.socket, "close");
+  host.socket.close();
+  await closed;
+
+  const data = { candidate: { candidate: "resume-test" } };
+  follower.socket.send(JSON.stringify({ type: "signal", target: clientId, data }));
+  await clockPong(follower.socket);
+
+  const resumedSocket = new WebSocket(server.ws, { headers: { Cookie: owner.cookie } });
+  await once(resumedSocket, "open");
+  const joined = message(resumedSocket, "joined");
+  const bufferedSignal = message(resumedSocket, "signal");
+  resumedSocket.send(JSON.stringify({ type: "join", syncProtocol: SYNC_PROTOCOL, roomId, reconnect: true, resumeToken }));
+  const [resumed, queuedSignal] = await Promise.all([joined, bufferedSignal]);
+  assert.equal(resumed.resumed, true);
+  assert.equal(resumed.clientId, clientId);
+  assert.equal(resumed.hostId, clientId);
+  assert.equal(resumed.members.length, 2);
+  const member = resumed.members.find((entry) => entry.id === clientId);
+  assert.equal(member.voiceEnabled, true);
+  assert.equal(member.voiceMuted, true);
+  assert.equal(member.voiceId, voice.voiceId);
+  assert.deepEqual(queuedSignal, { type: "signal", from: follower.response.clientId, data });
+
+  const signal = message(follower.socket, "signal");
+  resumedSocket.send(JSON.stringify({ type: "signal", target: follower.response.clientId, data }));
+  assert.deepEqual(await signal, { type: "signal", from: clientId, data });
+  assert.deepEqual(peerChanges, []);
+
+  const initialTurn = resumed.iceServers.find((entry) => entry.credential);
+  assert.ok(initialTurn);
+  const now = Date.now();
+  const clock = context.mock.method(Date, "now", () => now + 3000);
+  const issued = message(resumedSocket, "ice-servers");
+  resumedSocket.send(JSON.stringify({ type: "ice-servers", requestId: "refresh-turn" }));
+  const refreshed = await issued;
+  clock.mock.restore();
+  assert.equal(refreshed.requestId, "refresh-turn");
+  const newTurn = refreshed.iceServers.find((entry) => entry.credential);
+  assert.ok(newTurn);
+  assert.deepEqual(newTurn.urls, initialTurn.urls);
+  assert.equal(newTurn.username.split(":")[1], clientId);
+  assert.ok(Number(newTurn.username.split(":")[0]) > Number(initialTurn.username.split(":")[0]));
+  assert.notEqual(newTurn.credential, initialTurn.credential);
+
+  const replaced = once(resumedSocket, "close");
+  const replacement = await enter(server, owner.cookie, { roomId, reconnect: true, resumeToken: resumed.resumeToken });
+  await replaced;
+  assert.equal(replacement.response.clientId, clientId);
+  assert.equal(replacement.response.hostId, clientId);
+  const relayed = message(replacement.socket, "signal");
+  follower.socket.send(JSON.stringify({ type: "signal", target: clientId, data }));
+  assert.deepEqual(await relayed, { type: "signal", from: follower.response.clientId, data });
+  assert.deepEqual(peerChanges, []);
+});
+
+test("voice signals only pass between enabled participants and voice IDs change after rejoining", async (context) => {
+  const server = await fixture(context);
+  const owner = await register(server);
+  const guest = await register(server);
+  const roomId = "VOICE";
+  const host = await enter(server, owner.cookie, { roomId });
+  const follower = await enter(server, guest.cookie, { roomId });
+  const sockets = [host.socket, follower.socket];
+  const received = [];
+  for (const socket of sockets) {
+    socket.on("message", (data) => {
+      const value = JSON.parse(data);
+      if (value.type === "signal") received.push(value);
+    });
+  }
+
+  const hostVoice = await setVoice(host, true);
+  assert.ok(hostVoice.voiceId);
+  assert.equal((await setVoice(host, true, true)).voiceId, hostVoice.voiceId);
+  const data = { candidate: { candidate: "voice-test" } };
+  for (const [sender, receiver] of [[host, follower], [follower, host]]) {
+    sender.socket.send(JSON.stringify({ type: "signal", target: receiver.response.clientId, data }));
+    await clockPong(sender.socket);
+    await clockPong(receiver.socket);
+  }
+  assert.deepEqual(received, []);
+
+  const remoteUpdate = message(host.socket, "voice-state");
+  const followerVoice = await setVoice(follower, true);
+  assert.ok(followerVoice.voiceId);
+  assert.deepEqual(await remoteUpdate, followerVoice);
+  const delivered = message(follower.socket, "signal");
+  host.socket.send(JSON.stringify({ type: "signal", target: follower.response.clientId, data }));
+  assert.deepEqual(await delivered, { type: "signal", from: host.response.clientId, data });
+
+  assert.equal((await setVoice(follower, false)).voiceId, null);
+  assert.notEqual((await setVoice(follower, true)).voiceId, followerVoice.voiceId);
+});
+
+test("WebSocket reconnect needs the original account session and resume token to keep a member ID", async (context) => {
+  const server = await fixture(context);
+  const owner = await register(server);
+  const other = await register(server);
+  const roomId = "TOKEN";
+  const host = await enter(server, owner.cookie, { roomId });
+  const { clientId, resumeToken } = host.response;
+  const closed = once(host.socket, "close");
+  host.socket.terminate();
+  await closed;
+
+  const wrongAccount = await enter(server, other.cookie, { roomId, reconnect: true, resumeToken });
+  const wrongToken = await enter(server, owner.cookie, { roomId, reconnect: true, resumeToken: randomUUID() });
+  for (const attempted of [wrongAccount, wrongToken]) {
+    assert.notEqual(attempted.response.clientId, clientId);
+    assert.equal(attempted.response.hostId, clientId);
+    assert.notEqual(attempted.response.resumed, true);
+  }
+
+  const resumed = await enter(server, owner.cookie, { roomId, reconnect: true, resumeToken });
+  assert.equal(resumed.response.clientId, clientId);
+  assert.equal(resumed.response.hostId, clientId);
+});
+
+test("a disconnected WebSocket member leaves after the reconnect window", async (context) => {
+  const server = await fixture(context, { RECONNECT_GRACE_MS: "1000" });
+  const owner = await register(server);
+  const guest = await register(server);
+  const roomId = "EXPIRE";
+  const host = await enter(server, owner.cookie, { roomId });
+  const follower = await enter(server, guest.cookie, { roomId });
+  const departed = message(follower.socket, "peer-left");
+  const promoted = message(follower.socket, "host-changed");
+  const disconnectedAt = performance.now();
+  host.socket.terminate();
+
+  const [left, nextHost] = await Promise.all([departed, promoted]);
+  assert.equal(left.peerId, host.response.clientId);
+  assert.equal(nextHost.hostId, follower.response.clientId);
+  assert.ok(performance.now() - disconnectedAt >= 900);
+});
+
 test("merged resources hide provider identities; series line switching keeps episode, progress and host-only controls", async (context) => {
   const originalFetch = globalThis.fetch;
   context.mock.method(globalThis, "fetch", async (input, options) => {
@@ -129,7 +305,7 @@ test("merged resources hide provider identities; series line switching keeps epi
   assert.equal(detail.lines.length, 2);
   assert.ok(!JSON.stringify(detail).includes("private-player-name"));
   const owner = await register(server); const guest = await register(server);
-  const outdated = await enter(server, owner.cookie, { roomId: "OLD", syncProtocol: 0 }, "join-error");
+  const outdated = await enter(server, owner.cookie, { roomId: "OLD", syncProtocol: SYNC_PROTOCOL - 1 }, "join-error");
   assert.equal(outdated.response.code, 426); outdated.socket.close();
   const host = await enter(server, owner.cookie, { roomId: "LINES", selectionId: detail.playlists[0].selectionId, playlistIndex: 1 });
   const follower = await enter(server, guest.cookie, { roomId: "LINES" });
@@ -147,7 +323,9 @@ test("merged resources hide provider identities; series line switching keeps epi
   const changed = (await switched).command;
   assert.equal(changed.mediaUrl, "https://media.example.com/b-2.mp4");
   assert.equal(changed.position, 19); assert.equal(changed.playlistIndex, 1);
-  const promoted = message(follower.socket, "host-changed"); host.socket.close();
+  const promoted = message(follower.socket, "host-changed");
+  host.socket.send(JSON.stringify({ type: "leave" }));
+  host.socket.close();
   const nextHost = await promoted;
   assert.equal(nextHost.hostId, follower.response.clientId);
   assert.equal(nextHost.state.autoAdvance, false); assert.equal(nextHost.state.playlistIndex, 1);
@@ -160,7 +338,81 @@ test("episode matching distinguishes dated episodes and normalizes numbered epis
   assert.notEqual(episodeKey("20261001期"), episodeKey("20261002期"));
 });
 
-test("server sync pauses both clients on buffer loss, stalled status, excessive drift and signal latency without P2P", async (context) => {
+test("member status fanout publishes important changes immediately and limits routine updates", async (context) => {
+  const server = await fixture(context);
+  const owner = await register(server);
+  const guest = await register(server);
+  const host = await enter(server, owner.cookie, { roomId: "STATUS" });
+  const follower = await enter(server, guest.cookie, { roomId: "STATUS" });
+  let now = Date.now();
+  context.mock.method(Date, "now", () => now);
+  const playbackUpdates = [];
+  follower.socket.on("message", (data) => {
+    const update = JSON.parse(data);
+    if (update.type === "member-status") playbackUpdates.push(update.playback);
+  });
+
+  async function report(position, buffering) {
+    host.socket.send(JSON.stringify({ type: "member-status", playback: { position, buffering, ready: !buffering, sampledAt: now, syncRttMs: 10 } }));
+    for (const socket of [host.socket, follower.socket]) {
+      const pong = message(socket, "clock-pong");
+      socket.send(JSON.stringify({ type: "clock-ping" }));
+      await pong;
+    }
+  }
+
+  await report(1, false);
+  now += SYNC_TICK_MS;
+  await report(2, false);
+  await report(3, true);
+  now += MEMBER_STATUS_UPDATE_MS + 1;
+  await report(4, true);
+  assert.deepEqual(playbackUpdates.map(({ position, buffering }) => [position, buffering]), [[1, false], [3, true], [4, true]]);
+});
+
+test("paused rooms use the idle snapshot interval and accelerate during playback or sync waiting", async (context) => {
+  context.mock.timers.enable({ apis: ["setInterval"] });
+  const server = await fixture(context);
+  const owner = await register(server);
+  const mediaUrl = "https://media.example.com/cadence.mp4";
+  const host = await enter(server, owner.cookie, { roomId: "CADENCE", media: { title: "Sync", url: mediaUrl } });
+  const snapshots = [];
+  host.socket.on("message", (data) => {
+    const update = JSON.parse(data);
+    if (update.type === "sync-state") snapshots.push(update.state);
+  });
+
+  async function advance(duration) {
+    for (let elapsed = 0; elapsed < duration; elapsed += SYNC_TICK_MS) context.mock.timers.tick(SYNC_TICK_MS);
+    await clockPong(host.socket);
+  }
+
+  await advance(SYNC_IDLE_TICK_MS - SYNC_TICK_MS);
+  assert.equal(snapshots.length, 0);
+  await advance(SYNC_TICK_MS);
+  assert.equal(snapshots.length, 1);
+  assert.equal(snapshots[0].validUntil - snapshots[0].serverTime, SYNC_LEASE_MS);
+
+  host.socket.send(JSON.stringify({ type: "member-status", playback: {
+    mediaUrl, position: 0, ready: true, paused: true, sequence: 0, sampledAt: Date.now(), syncRttMs: 10,
+  } }));
+  const started = message(host.socket, "sync-command");
+  host.socket.send(JSON.stringify({ type: "sync-command", command: { sequence: 1, paused: false, position: 0, executeAt: Date.now() } }));
+  assert.equal((await started).command.paused, false);
+  await advance(SYNC_TICK_MS);
+  assert.equal(snapshots.length, 2);
+  assert.equal(snapshots.at(-1).paused, false);
+
+  const holding = message(host.socket, "sync-state");
+  host.socket.send(JSON.stringify({ type: "sync-hold" }));
+  assert.equal((await holding).state.syncWaiting, true);
+  assert.equal(snapshots.length, 3);
+  await advance(SYNC_TICK_MS);
+  assert.equal(snapshots.length, 4);
+  assert.equal(snapshots.at(-1).syncWaiting, true);
+});
+
+test("server sync tolerates brief playback faults and pauses both clients when a fault persists", async (context) => {
   const server = await fixture(context);
   const owner = await register(server); const guest = await register(server);
   const host = await enter(server, owner.cookie, { roomId: "STRICT", media: { title: "Sync", url: "https://media.example.com/sync.mp4" } });
@@ -178,7 +430,13 @@ test("server sync pauses both clients on buffer loss, stalled status, excessive 
   context.after(() => { clearInterval(reports); host.socket.close(); follower.socket.close(); });
   async function start() {
     guestFault = {}; guestSilent = false;
-    const acknowledged = message(host.socket, "member-status"); report(follower.socket); report(host.socket); await acknowledged;
+    const clocks = [host.socket, follower.socket].map((socket) => {
+      const pong = message(socket, "clock-pong");
+      report(socket);
+      socket.send(JSON.stringify({ type: "clock-ping" }));
+      return pong;
+    });
+    await Promise.all(clocks);
     const commanded = message(host.socket, "sync-command");
     host.socket.send(JSON.stringify({ type: "sync-command", command: { id: randomUUID(), sequence: state.sequence + 1, paused: false, position: state.position, executeAt: Date.now() + 100 } }));
     const command = (await commanded).command;
@@ -187,21 +445,65 @@ test("server sync pauses both clients on buffer loss, stalled status, excessive 
     await new Promise((resolve) => setTimeout(resolve, 350));
     assert.equal(state.paused, false);
   }
-  for (const fault of [{ buffering: true, ready: false, paused: true }, { position: 30 }, { syncRttMs: 500 }, null]) {
-    await start();
+
+  async function assertPlayingFor(duration) {
+    const deadline = performance.now() + duration;
+    do {
+      const update = await message(host.socket, "sync-state");
+      assert.equal(update.state.paused, false);
+    } while (performance.now() < deadline);
+  }
+
+  await start();
+  guestFault = { buffering: true, ready: false, paused: true };
+  report(follower.socket, guestFault);
+  await assertPlayingFor(2 * SYNC_TICK_MS);
+  guestFault = { syncRttMs: 500 };
+  report(follower.socket, guestFault);
+  await assertPlayingFor(SYNC_ISSUE_GRACE_MS + SYNC_TICK_MS);
+
+  guestSilent = true;
+  await assertPlayingFor(2 * SYNC_TICK_MS);
+  guestSilent = false;
+  guestFault = {};
+  report(follower.socket);
+  await assertPlayingFor(SYNC_ISSUE_GRACE_MS + SYNC_TICK_MS);
+
+  for (const [fault, reason] of [
+    [{ buffering: true, ready: false, paused: true }, "等待缓冲"],
+    [{ position: 30 }, "播放进度偏差"],
+    [{ sequence: -1 }, "等待进度确认"],
+    [{ syncRttMs: MAX_SYNC_RTT_MS + 1 }, "同步信号延迟"],
+    [null, "同步信号延迟"],
+  ]) {
+    if (state.paused) await start();
     const stoppedHost = message(host.socket, "sync-command");
     const stoppedGuest = message(follower.socket, "sync-command");
-    const began = Date.now();
+    const began = performance.now();
     guestFault = fault || {}; guestSilent = fault === null;
     if (!guestSilent) report(follower.socket, guestFault);
     const [a, b] = await Promise.all([stoppedHost, stoppedGuest]);
     assert.equal(a.command.paused, true); assert.equal(b.command.paused, true);
     assert.equal(a.command.position, b.command.position);
-    assert.ok(Date.now() - began < 1000);
+    assert.equal(a.command.syncReason, reason);
+    assert.equal(b.command.syncReason, reason);
+    const elapsed = performance.now() - began;
+    assert.ok(elapsed >= SYNC_ISSUE_GRACE_MS - 50);
+    assert.ok(elapsed < SYNC_LEASE_MS + SYNC_ISSUE_GRACE_MS + 6 * SYNC_TICK_MS);
     state = { ...a.command, serverTime: Date.now() };
   }
   await start();
-  const departed = message(host.socket, "sync-command"); follower.socket.close();
+  const held = message(host.socket, "sync-command");
+  follower.socket.send(JSON.stringify({ type: "sync-hold" }));
+  const hold = (await held).command;
+  assert.equal(hold.paused, true);
+  assert.equal(hold.syncReason, "等待全员同步");
+  state = { ...hold, serverTime: Date.now() };
+
+  await start();
+  const departed = message(host.socket, "sync-command");
+  follower.socket.send(JSON.stringify({ type: "leave" }));
+  follower.socket.close();
   const stopped = (await departed).command;
   assert.equal(stopped.paused, true); assert.equal(stopped.requireHostResume, true);
 });
