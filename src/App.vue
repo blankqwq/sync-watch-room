@@ -37,7 +37,7 @@ import AccountDialog from "./AccountDialog.vue";
 import CoverImage from "./CoverImage.vue";
 import AppIcon from "./AppIcon.vue";
 import { requestJson } from "./api.js";
-import { checkMediaAvailability, isMediaUnavailable, isResourceUnavailable } from "./media-availability.js";
+import { isMediaUnavailable, isResourceUnavailable, selectMediaLine } from "./media-availability.js";
 
 const {
   activeTab,
@@ -109,6 +109,11 @@ const {
   videoFrame,
   videoMuted,
   voiceError,
+  audioPlaybackBlocked,
+  retryingAudioPlayback,
+  resumeRemoteAudio,
+  voiceRetryAvailable,
+  retryVoiceConnection,
   voiceJoined,
   voiceMuted,
   voiceProcessing,
@@ -299,11 +304,9 @@ async function openSeries(series, index = 0) {
   const item = series.items[index];
   if (!item) return showToast("这个剧集暂时没有可观看的分集");
   checkingResource.value = true;
-  let selected = null;
+  let selected;
   try {
-    for (const line of [item, ...(item.alternatives || [])]) {
-      try { await checkMediaAvailability(line.url); selected = line; break; } catch { /* Try another line for this episode. */ }
-    }
+    selected = await selectMediaLine([item, ...(item.alternatives || [])]);
   } finally { checkingResource.value = false; }
   if (!selected) { showToast("这个分集没有可加载的线路，已跳过"); return; }
   seriesDialog.value?.close();
@@ -564,8 +567,10 @@ watch(
 
         <div class="media-bar">
           <div class="media-actions">
-            <span v-if="voiceJoined || voiceStarting || voiceError" class="voice-status" :class="{ error: voiceError }" role="status">{{ voiceStatus }}</span>
+            <span v-if="voiceJoined || voiceStarting || voiceError" class="voice-status" :class="{ error: voiceError || audioPlaybackBlocked || voiceRetryAvailable }" role="status">{{ voiceStatus }}</span>
             <div class="voice-control">
+              <button v-if="audioPlaybackBlocked" class="secondary-button" type="button" :disabled="retryingAudioPlayback" @click="resumeRemoteAudio">恢复语音播放</button>
+              <button v-if="voiceRetryAvailable" class="secondary-button" type="button" @click="retryVoiceConnection">重新连接语音</button>
               <label v-if="voiceJoined" class="mic-switch">
                 <input type="checkbox" :checked="!voiceMuted" @change="toggleMicrophone" />
                 <span class="switch-track" aria-hidden="true"></span>
@@ -666,7 +671,7 @@ watch(
                     <span class="network-metric" :class="networkTone(member)">
                       <Mic :size="11" />语音 {{ networkLabel(member) }}
                     </span>
-                    <span v-if="member.network?.packetLoss >= 1">语音丢包 {{ Math.round(member.network.packetLoss) }}%</span>
+                    <span v-if="member.network?.packetLoss >= 1">近 6 秒语音丢包 {{ Math.round(member.network.packetLoss) }}%</span>
                   </template>
                 </div>
                 <div v-if="mediaUrl" class="buffer-meter" aria-hidden="true">
@@ -684,7 +689,7 @@ watch(
   <div ref="remoteAudioContainer" hidden></div>
   <AccountDialog ref="accountDialog" @authenticated="authenticated" />
   <dialog ref="joinDialog" class="room-entry-dialog" @close="sharedRoomInvite = false" @click="event => { if (event.target === joinDialog) joinDialog.close(); }"><form @submit.prevent="enterRoom"><div class="dialog-heading"><h2>加入房间</h2><button class="icon-button" type="button" aria-label="关闭加入房间" @click="joinDialog.close()"><X :size="18" /></button></div><p v-if="sharedRoomInvite" class="form-note">是否加入房间 {{ joinRoomId }}？确认后将与房间成员同步观看。</p><label><span>房间码</span><input v-model="joinRoomId" maxlength="8" pattern="[A-Za-z0-9]{1,8}" autocomplete="off" placeholder="输入朋友分享的房间码" required /></label><label><span>昵称</span><input v-model="joinName" maxlength="20" autocomplete="nickname" required /></label><button class="primary-button" type="submit" :disabled="joining">{{ joining ? '连接中…' : '加入房间' }}</button><button v-if="sharedRoomInvite" class="secondary-button" type="button" @click="joinDialog.close()">暂不加入</button><button v-else class="text-button" type="button" :disabled="joining" @click="createEmptyRoom">创建空房间</button></form></dialog>
-  <dialog ref="lineDialog" class="resource-detail-dialog" @click="event => { if (event.target === lineDialog) lineDialog.close(); }"><div class="resource-detail"><div class="dialog-heading"><div><span class="eyebrow">保留进度，继续观看</span><h2>切换播放线路</h2></div><button class="icon-button" type="button" aria-label="关闭线路选择" @click="lineDialog.close()"><X :size="18" /></button></div><p class="admin-muted">分集顺序不变，所有房间成员会一起切换。</p><p v-if="linesLoading" class="empty-note">正在寻找可用线路…</p><p v-else-if="!availableLines.length" class="empty-note">暂时没有其他可用线路。</p><div class="episode-grid"><button v-for="line in availableLines" :key="line.id" class="episode-button" type="button" :disabled="line.current" @click="chooseLine(line)">{{ line.name }}{{ line.current ? ' · 当前' : '' }}<ArrowRight :size="14" /></button></div></div></dialog>
+  <dialog ref="lineDialog" class="resource-detail-dialog" @click="event => { if (event.target === lineDialog) lineDialog.close(); }"><div class="resource-detail"><div class="dialog-heading"><div><span class="eyebrow">保留进度，继续观看</span><h2>切换播放线路</h2></div><button class="icon-button" type="button" aria-label="关闭线路选择" @click="lineDialog.close()"><X :size="18" /></button></div><p class="admin-muted">分集顺序不变，所有房间成员会一起切换。</p><p v-if="linesLoading" class="empty-note">正在寻找可用线路…</p><p v-else-if="!availableLines.length" class="empty-note">暂时没有其他可用线路。</p><div class="episode-grid"><button v-for="line in availableLines" :key="line.id" class="episode-button" type="button" :disabled="line.current" @click="chooseLine(line)">{{ line.name }}{{ line.current ? ' · 当前' : line.probe === 'unverified' ? ' · 待验证' : '' }}<ArrowRight :size="14" /></button></div></div></dialog>
 
   <dialog ref="seriesDialog" class="resource-detail-dialog" @click="event => { if (event.target === seriesDialog) seriesDialog.close(); }"><div v-if="selectedSeries" class="resource-detail"><div class="dialog-heading"><div><span class="eyebrow">选集</span><h2>{{ selectedSeries.title }}</h2></div><button class="icon-button" type="button" aria-label="关闭选集" @click="seriesDialog.close()"><X :size="18" /></button></div><p class="admin-muted">{{ selectedSeries.description || '选择一集，开启你的放映室。' }}</p><span class="series-detail-cover"><CoverImage :src="selectedSeries.poster" :title="selectedSeries.title" compact /></span><div class="episode-grid"><button v-for="(item, index) in selectedSeries.items" :key="item.id" class="episode-button" type="button" :disabled="joining || checkingResource" @click="openSeries(selectedSeries, index)"><span>{{ index + 1 }}</span>{{ item.title }}</button></div></div></dialog>
 

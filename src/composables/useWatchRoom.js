@@ -1,7 +1,8 @@
 import { computed, nextTick, onBeforeUnmount, reactive, ref } from "vue";
 import { SYNC_TICK_MS, SYNC_IDLE_TICK_MS, SYNC_LEASE_MS, SYNC_PROTOCOL, MEMBER_STATUS_UPDATE_MS, MAX_SYNC_DELAY_MS, MAX_SYNC_RTT_MS, ALIGN_TOLERANCE_SECONDS, memberStatusChanged } from "../../shared/sync.js";
-import { checkMediaAvailability, clearMediaFailure, markMediaAvailable, markMediaUnavailable } from "../media-availability.js";
+import { checkMediaAvailability, clearMediaFailure, markMediaAvailable, markMediaUnavailable, prioritizeMediaLines } from "../media-availability.js";
 import { describeHlsError } from "../media-errors.js";
+import { AUDIO_LOSS_WINDOW_MS, createAudioLossSampler } from "../voice-quality.js";
 
 const DEFAULT_ICE_SERVERS = [{ urls: "stun:stun.l.google.com:19302" }];
 const COMMAND_DELAY_MS = 180;
@@ -156,10 +157,14 @@ export function useWatchRoom() {
   let toastTimer = null;
 
   const peers = new Map();
+  const failedVoicePeers = reactive(new Map());
   const pendingCommands = new Set();
   const scheduledCommands = new Set();
   const typingTimers = new Map();
   const remoteAudios = new Map();
+  const blockedAudios = reactive(new Set());
+  const audioPlaybackBlocked = computed(() => blockedAudios.size > 0);
+  const retryingAudioPlayback = ref(false);
 
   const memberList = computed(() => [...members.values()]);
   const isHost = computed(() => Boolean(clientId.value && clientId.value === hostId.value));
@@ -174,17 +179,19 @@ export function useWatchRoom() {
     const names = [...typingPeers.values()];
     return names.length ? `${names.slice(0, 2).join("、")} 正在输入…` : "";
   });
+  const voiceRetryAvailable = computed(() => voiceJoined.value && connected.value && failedVoicePeers.size > 0);
   const voiceStatus = computed(() => {
     if (voiceError.value) return voiceError.value;
+    if (audioPlaybackBlocked.value) return "远端语音尚未播放";
     if (voiceStarting.value) return "正在请求麦克风权限…";
     if (voiceProcessing.value) return "正在应用语音设置…";
     if (!voiceJoined.value) return "语音未加入";
     if (!connected.value) return "等待房间重连";
     const othersInVoice = memberList.value.some((member) => member.id !== clientId.value && member.voiceEnabled);
     if (!othersInVoice) return "等待其他成员加入语音";
+    if (voiceRetryAvailable.value) return "语音连接失败，可重试";
     const state = members.get(clientId.value)?.network?.connectionState;
-    if (state === "failed") return "部分语音连接异常";
-    if (state === "disconnected") return "语音正在恢复…";
+    if (state === "failed" || state === "disconnected") return "语音正在恢复…";
     if (state !== "connected") return "正在连接语音…";
     if (voiceMuted.value) return "语音中 · 已静音";
     return noiseSuppressionEnabled.value ? "语音中 · RNNoise" : "语音中";
@@ -461,7 +468,7 @@ export function useWatchRoom() {
             showToast("HLS 解码异常，正在恢复");
             hls?.recoverMediaError();
           } else {
-            failMedia(url, reason.message, true);
+            failMedia(url, reason.message, reason.unavailable);
           }
         });
         hls.loadSource(url);
@@ -519,7 +526,7 @@ export function useWatchRoom() {
     if (isHlsMedia(mediaUrl.value)) {
       const type = videoElement.value?.error?.code === MediaError.MEDIA_ERR_NETWORK ? "networkError" : "mediaError";
       const reason = describeHlsError({ type }, mediaUrl.value, location.origin, navigator.onLine);
-      return failMedia(mediaUrl.value, reason.message, true);
+      return failMedia(mediaUrl.value, reason.message, reason.unavailable);
     }
     playbackBuffering = true;
     publishMemberStatus();
@@ -907,10 +914,21 @@ export function useWatchRoom() {
   }
 
   async function samplePeerNetwork(peer) {
+    if (!currentPeer(peer)) return;
+    if (!peerConnected(peer)) {
+      peer.audioLossSampler = null;
+      peer.packetLoss = null;
+      peer.latencyMs = null;
+      peer.samplingAt = null;
+      return;
+    }
+    const sampledAt = performance.now();
+    if (peer.samplingAt != null && sampledAt - peer.samplingAt < AUDIO_LOSS_WINDOW_MS) return;
+    peer.samplingAt = sampledAt;
+
     try {
       const reports = await peer.connection.getStats();
-      let received = 0;
-      let lost = 0;
+      if (!currentPeer(peer) || !peerConnected(peer) || peer.samplingAt !== sampledAt || performance.now() - sampledAt >= AUDIO_LOSS_WINDOW_MS) return;
       let selectedPair = null;
       reports.forEach((report) => {
         if (report.type === "transport" && report.selectedCandidatePairId) {
@@ -919,11 +937,10 @@ export function useWatchRoom() {
         if (report.type === "candidate-pair" && report.state === "succeeded" && report.nominated) {
           selectedPair = selectedPair || report;
         }
-        if (report.type !== "inbound-rtp" || report.kind !== "audio" || report.isRemote) return;
-        received += report.packetsReceived || 0;
-        lost += report.packetsLost || 0;
       });
-      peer.packetLoss = received + lost > 0 ? (lost / (received + lost)) * 100 : null;
+      peer.audioLossSampler ||= createAudioLossSampler();
+      peer.packetLoss = peer.audioLossSampler(reports, sampledAt);
+      peer.packetLossSampledAt = sampledAt;
       peer.latencyMs = Number.isFinite(selectedPair?.currentRoundTripTime) ? Math.round(selectedPair.currentRoundTripTime * 1000) : null;
       if (selectedPair) {
         const localCandidate = reports.get(selectedPair.localCandidateId);
@@ -933,28 +950,34 @@ export function useWatchRoom() {
         }
       }
     } catch {
+      if (!currentPeer(peer) || peer.samplingAt !== sampledAt) return;
+      peer.audioLossSampler = null;
       peer.packetLoss = null;
       peer.latencyMs = null;
+    } finally {
+      if (peer.samplingAt === sampledAt) peer.samplingAt = null;
     }
   }
 
   function refreshLocalNetwork() {
     const peerValues = [...peers.values()];
     if (!peerValues.length) {
-      localNetwork = { latencyMs: null, packetLoss: null, connectionState: "new", path: "checking" };
+      localNetwork = { latencyMs: null, packetLoss: null, connectionState: failedVoicePeers.size ? "failed" : "new", path: "checking" };
       return;
     }
 
-    const states = peerValues.map((peer) => peer.connection.connectionState);
-    const connectionState = states.includes("failed") || states.includes("closed")
+    const states = peerValues.flatMap((peer) => [peer.connection.connectionState, peer.connection.iceConnectionState]);
+    const connectionState = failedVoicePeers.size || states.includes("failed") || states.includes("closed")
       ? "failed"
       : states.includes("disconnected")
         ? "disconnected"
-        : states.every((state) => state === "connected")
+        : peerValues.every(peerConnected)
           ? "connected"
           : "connecting";
     const latencies = peerValues.filter(peerConnected).map((peer) => peer.latencyMs).filter(Number.isFinite);
-    const losses = peerValues.map((peer) => peer.packetLoss).filter(Number.isFinite);
+    const now = performance.now();
+    const losses = peerValues.filter((peer) => peerConnected(peer) && now - peer.packetLossSampledAt < AUDIO_LOSS_WINDOW_MS)
+      .map((peer) => peer.packetLoss).filter(Number.isFinite);
     const paths = peerValues.map((peer) => peer.path);
     localNetwork = {
       latencyMs: latencies.length ? Math.round(Math.max(...latencies)) : null,
@@ -979,6 +1002,16 @@ export function useWatchRoom() {
     }
   }
 
+  async function playRemoteAudio(peerId, audio) {
+    const stream = audio.srcObject;
+    try {
+      await audio.play();
+      if (remoteAudios.get(peerId) === audio && stream === audio.srcObject) blockedAudios.delete(peerId);
+    } catch {
+      if (remoteAudios.get(peerId) === audio && stream === audio.srcObject) blockedAudios.add(peerId);
+    }
+  }
+
   function attachRemoteVoice(peerId, stream) {
     let audio = remoteAudios.get(peerId);
     if (!audio) {
@@ -991,12 +1024,11 @@ export function useWatchRoom() {
     }
     audio.srcObject = stream;
     audio.muted = !voiceJoined.value;
-    if (voiceJoined.value) audio.play().catch(() => {
-      if (remoteAudios.get(peerId) === audio) voiceError.value = "点击页面后恢复语音";
-    });
+    if (voiceJoined.value) playRemoteAudio(peerId, audio);
   }
 
   function removeRemoteVoice(peerId) {
+    blockedAudios.delete(peerId);
     const audio = remoteAudios.get(peerId);
     if (!audio) return;
     audio.srcObject = null;
@@ -1009,8 +1041,8 @@ export function useWatchRoom() {
   }
 
   function peerConnected(peer) {
-    return peer.connection.connectionState === "connected"
-      && ["connected", "completed"].includes(peer.connection.iceConnectionState);
+    const { connectionState, iceConnectionState } = peer.connection;
+    return (!connectionState || connectionState === "connected") && ["connected", "completed"].includes(iceConnectionState);
   }
 
   function finishIceServerRequest(received) {
@@ -1083,7 +1115,6 @@ export function useWatchRoom() {
     reconcileVoicePeers();
     for (const peer of peers.values()) {
       for (const payload of peer.outgoingSignals.splice(0)) send(payload);
-      if (peer.recoveryAttempts >= 2) peer.recoveryAttempts = 0;
       handlePeerState(peer);
     }
   }
@@ -1093,6 +1124,7 @@ export function useWatchRoom() {
     if (peerConnected(peer) && !peer.rebuildRequested) {
       clearPeerRecoveryTimer(peer);
       peer.recoveryAttempts = 0;
+      failedVoicePeers.delete(peer.id);
     } else {
       schedulePeerRecovery(peer);
     }
@@ -1101,28 +1133,63 @@ export function useWatchRoom() {
   }
 
   function schedulePeerRecovery(peer) {
-    if (!signalingReady() || peer.recovering || peer.recoveryAttempts >= 2) return;
+    if (!signalingReady() || peer.recovering || failedVoicePeers.has(peer.id)) return;
     const failed = peer.connection.iceConnectionState === "failed" || peer.connection.connectionState === "failed";
-    const closed = peer.connection.connectionState === "closed";
-    const urgent = peer.rebuildRequested || closed || (failed && peer.recoveryAttempts === 0);
+    const closed = peer.connection.iceConnectionState === "closed" || peer.connection.connectionState === "closed";
+    const urgent = peer.rebuildRequested || (!peer.recoveryAttempts && (closed || failed));
     if (peer.recoveryTimer && !urgent) return;
     clearPeerRecoveryTimer(peer);
     const disconnected = peer.connection.iceConnectionState === "disconnected" || peer.connection.connectionState === "disconnected";
     const delay = urgent ? 0 : disconnected && !peer.recoveryAttempts ? PEER_DISCONNECTED_GRACE_MS : PEER_CONNECT_TIMEOUT_MS;
     peer.recoveryTimer = setTimeout(() => {
       peer.recoveryTimer = null;
-      recoverPeer(peer);
+      if (!currentPeer(peer) || !signalingReady()) return;
+      if (peer.recoveryAttempts >= 2) markVoicePeerFailed(peer.id, peer.voicePair);
+      else recoverPeer(peer);
     }, delay);
+  }
+
+  function markVoicePeerFailed(peerId, voicePair) {
+    failedVoicePeers.set(peerId, voicePair);
+    refreshLocalNetwork();
+    publishMemberStatus();
+  }
+
+  function requestPeerRebuild(peer) {
+    failedVoicePeers.delete(peer.id);
+    peer.recoveryAttempts = 0;
+    peer.rebuildRequested = true;
+    handlePeerState(peer);
+  }
+
+  function retryVoiceConnection() {
+    if (!voiceRetryAvailable.value || !signalingReady()) return;
+    for (const [peerId, voicePair] of [...failedVoicePeers]) {
+      failedVoicePeers.delete(peerId);
+      if (voicePairId(peerId) !== voicePair) continue;
+      const previous = peers.get(peerId);
+      const peer = previous || createPeer(peerId);
+      if (!peer) continue;
+      if (peer.initiator) {
+        if (previous) requestPeerRebuild(peer);
+      } else {
+        clearPeerRecoveryTimer(peer);
+        peer.recoveryAttempts = 2;
+        peer.retryId = createRequestId();
+        sendPeerSignal(peer, { retryId: peer.retryId });
+        handlePeerState(peer);
+      }
+    }
   }
 
   async function recoverPeer(peer) {
     if (!currentPeer(peer) || !signalingReady() || (peerConnected(peer) && !peer.rebuildRequested)) return;
     const rebuild = peer.rebuildRequested || peer.recoveryAttempts > 0 || peer.connection.connectionState === "closed"
-      || (!peer.initiator && !peer.connection.remoteDescription);
-    const attempt = rebuild ? 2 : 1;
+      || typeof peer.connection.restartIce !== "function" || (!peer.initiator && !peer.connection.remoteDescription);
     if (rebuild && !peer.initiator) {
       peer.recoveryAttempts = 2;
       sendPeerSignal(peer, { rebuild: true });
+      handlePeerState(peer);
       return;
     }
 
@@ -1130,19 +1197,21 @@ export function useWatchRoom() {
     try {
       const configured = await refreshPeerIceServers(peer);
       if (!currentPeer(peer) || !signalingReady() || (peerConnected(peer) && !peer.rebuildRequested)) return;
-      peer.recoveryAttempts = attempt;
+      const replace = rebuild || peer.rebuildRequested;
+      peer.recoveryAttempts = replace ? 2 : 1;
+      peer.rebuildRequested = false;
       if (!configured) return;
-      if (rebuild || peer.rebuildRequested) {
+      if (replace) {
         const generation = createRequestId();
-        closePeer(peer.id);
-        const replacement = createPeer(peer.id, generation, 2);
-        if (replacement) sendPeerSignal(replacement, { reset: true });
+        const replacement = createPeer(peer.id, generation);
+        if (replacement) sendPeerSignal(replacement, { reset: true, previousGeneration: peer.generation, retryId: peer.remoteRetryId });
       } else {
         peer.iceRestartOffer = true;
         peer.connection.restartIce();
       }
     } catch (error) {
-      peer.recoveryAttempts = attempt;
+      peer.recoveryAttempts = rebuild || peer.rebuildRequested || peer.recoveryAttempts === 2 ? 2 : 1;
+      peer.rebuildRequested = false;
       console.warn("WebRTC recovery failed", error);
     } finally {
       peer.recovering = false;
@@ -1178,17 +1247,26 @@ export function useWatchRoom() {
     for (const [peerId, peer] of peers) {
       if (voicePairId(peerId) !== peer.voicePair) closePeer(peerId);
     }
+    for (const [peerId, voicePair] of failedVoicePeers) {
+      if (voicePairId(peerId) !== voicePair) closePeer(peerId);
+    }
     if (!voiceJoined.value || !signalingReady()) return;
     for (const member of members.values()) createPeer(member.id);
   }
 
-  function createPeer(peerId, generation = "", recoveryAttempts = 0) {
-    if (peers.has(peerId)) return peers.get(peerId);
+  function createPeer(peerId, generation = "") {
+    const previous = peers.get(peerId);
+    if (previous && (!generation || generation === previous.generation)) return previous;
     const voicePair = voicePairId(peerId);
     if (!voicePair || !signalingReady()) return null;
+    if (!generation && failedVoicePeers.get(peerId) === voicePair) return null;
     let connection;
     try { connection = new RTCPeerConnection({ iceServers }); }
-    catch { voiceError.value = "无法建立语音连接，请重新加入语音"; return null; }
+    catch {
+      markVoicePeerFailed(peerId, voicePair);
+      return null;
+    }
+    if (previous) closePeer(peerId);
     const initiator = String(clientId.value) < String(peerId);
     const peer = {
       id: peerId,
@@ -1207,7 +1285,9 @@ export function useWatchRoom() {
       settingRemoteAnswer: false,
       iceRestartOffer: false,
       rebuildRequested: false,
-      recoveryAttempts,
+      retryId: "",
+      remoteRetryId: previous?.remoteRetryId || "",
+      recoveryAttempts: generation ? 2 : 0,
       recoveryTimer: null,
       recovering: false,
     };
@@ -1229,25 +1309,36 @@ export function useWatchRoom() {
   }
 
   function closePeer(peerId) {
+    const failed = failedVoicePeers.delete(peerId);
     const peer = peers.get(peerId);
-    if (!peer) return;
-    peers.delete(peerId);
-    clearPeerRecoveryTimer(peer);
-    peer.connection.close();
-    removeRemoteVoice(peerId);
+    if (!peer && !failed) return;
+    if (peer) {
+      peers.delete(peerId);
+      clearPeerRecoveryTimer(peer);
+      peer.connection.close();
+      removeRemoteVoice(peerId);
+    }
     refreshLocalNetwork();
     publishMemberStatus();
   }
 
   function handleSignal({ from, data }) {
     if (!data?.voicePair || data.voicePair !== voicePairId(from)) return;
-    let peer = createPeer(from);
+    const peer = createPeer(from);
     if (!peer) return;
+    if (!data.reset && peer.initiator && typeof data.retryId === "string" && data.retryId && data.retryId.length <= 64) {
+      if (data.retryId !== peer.remoteRetryId) {
+        peer.remoteRetryId = data.retryId;
+        requestPeerRebuild(peer);
+      }
+      return;
+    }
     const generation = data.generation || "";
     if (generation !== peer.generation) {
-      if (!data.reset || peer.initiator || !generation) return;
-      closePeer(from);
-      createPeer(from, generation, 2);
+      const matchesRetry = peer.retryId && peer.retryId === data.retryId;
+      const matchesPrevious = data.previousGeneration === undefined || data.previousGeneration === peer.generation;
+      if (!data.reset || peer.initiator || !generation || (!matchesRetry && !matchesPrevious)) return;
+      createPeer(from, generation);
       return;
     }
     if (data.rebuild && peer.initiator && peer.recoveryAttempts < 2) {
@@ -1328,41 +1419,87 @@ export function useWatchRoom() {
 
   function destroyVoicePipeline(pipeline) {
     if (!pipeline) return;
-    pipeline.suppressor?.destroy();
-    pipeline.source.disconnect();
+    pipeline.source?.disconnect();
     pipeline.suppressor?.disconnect();
-    pipeline.gain.disconnect();
-    pipeline.stream.getTracks().forEach((track) => track.stop());
+    pipeline.suppressor?.destroy();
+    pipeline.gain?.disconnect();
+    pipeline.stream?.getTracks().forEach((track) => track.stop());
     pipeline.context.close().catch(() => {});
   }
 
-  async function createVoicePipeline(stream, useNoiseSuppression) {
+  function createVoicePipeline(stream) {
     const context = new AudioContext({ latencyHint: "interactive", sampleRate: 48000 });
-    const source = context.createMediaStreamSource(stream);
-    const gain = context.createGain();
-    const destination = context.createMediaStreamDestination();
-    const pipeline = { context, source, suppressor: null, gain, destination, stream: destination.stream };
-
+    const pipeline = { context, source: null, gain: null, stream: null, suppressor: null, workletLoaded: false };
     try {
-      await context.resume();
-      let output = source;
-      if (useNoiseSuppression) {
-        const resources = await loadRnnoiseResources();
-        await context.audioWorklet.addModule(resources.workletUrl);
-        pipeline.suppressor = new resources.RnnoiseWorkletNode(context, {
-          maxChannels: 1,
-          wasmBinary: resources.wasmBinary,
-        });
-        source.connect(pipeline.suppressor);
-        output = pipeline.suppressor;
-      }
-      output.connect(gain);
-      gain.connect(destination);
-      gain.gain.value = microphoneGain.value / 100;
+      pipeline.source = context.createMediaStreamSource(stream);
+      pipeline.gain = context.createGain();
+      const destination = context.createMediaStreamDestination();
+      pipeline.stream = destination.stream;
+      pipeline.source.connect(pipeline.gain);
+      pipeline.gain.connect(destination);
+      pipeline.gain.gain.value = microphoneGain.value / 100;
       return pipeline;
     } catch (error) {
       destroyVoicePipeline(pipeline);
       throw error;
+    }
+  }
+
+  function bypassVoiceNoiseSuppression(pipeline) {
+    const suppressor = pipeline.suppressor;
+    pipeline.source.connect(pipeline.gain);
+    pipeline.source.disconnect(suppressor);
+    suppressor.disconnect();
+    suppressor.destroy();
+    pipeline.suppressor = null;
+  }
+
+  function reportVoiceNoiseSuppressionUnavailable() {
+    noiseSuppressionEnabled.value = false;
+    localStorage.setItem("watch-noise-suppression", "false");
+    showToast("RNNoise 不可用，麦克风降噪已关闭");
+  }
+
+  async function setVoiceNoiseSuppression(pipeline, enabled) {
+    if (enabled === Boolean(pipeline.suppressor)) return;
+    voiceProcessing.value = true;
+    try {
+      if (!enabled) {
+        bypassVoiceNoiseSuppression(pipeline);
+        return;
+      }
+
+      const resources = await loadRnnoiseResources();
+      if (pipeline !== voicePipeline) return;
+      if (!pipeline.workletLoaded) {
+        await pipeline.context.audioWorklet.addModule(resources.workletUrl);
+        if (pipeline !== voicePipeline) return;
+        pipeline.workletLoaded = true;
+      }
+      const suppressor = new resources.RnnoiseWorkletNode(pipeline.context, {
+        maxChannels: 1,
+        wasmBinary: resources.wasmBinary,
+      });
+      suppressor.addEventListener("processorerror", () => {
+        if (pipeline !== voicePipeline || pipeline.suppressor !== suppressor) return;
+        bypassVoiceNoiseSuppression(pipeline);
+        reportVoiceNoiseSuppressionUnavailable();
+      });
+      let connected = false;
+      try {
+        suppressor.connect(pipeline.gain);
+        pipeline.source.connect(suppressor);
+        connected = true;
+        pipeline.source.disconnect(pipeline.gain);
+      } catch (error) {
+        if (connected) pipeline.source.disconnect(suppressor);
+        suppressor.disconnect();
+        suppressor.destroy();
+        throw error;
+      }
+      pipeline.suppressor = suppressor;
+    } finally {
+      if (pipeline === voicePipeline) voiceProcessing.value = false;
     }
   }
 
@@ -1378,54 +1515,14 @@ export function useWatchRoom() {
     }).catch(() => {});
   }
 
-  async function rebuildVoicePipeline() {
-    const stream = rawVoiceStream;
-    if (!stream) return;
-    voiceProcessing.value = true;
-    const previousPipeline = voicePipeline;
-    const previousTrack = localVoiceStream?.getAudioTracks()[0] || null;
-    let nextPipeline;
-
-    try {
-      await configureRawVoiceTrack();
-      try {
-        nextPipeline = await createVoicePipeline(stream, noiseSuppressionEnabled.value);
-      } catch (error) {
-        if (stream !== rawVoiceStream) return;
-        if (!noiseSuppressionEnabled.value) throw error;
-        noiseSuppressionEnabled.value = false;
-        localStorage.setItem("watch-noise-suppression", "false");
-        nextPipeline = await createVoicePipeline(stream, false);
-        showToast("RNNoise 不可用，麦克风降噪已关闭");
-      }
-      if (stream !== rawVoiceStream) { destroyVoicePipeline(nextPipeline); return; }
-
-      const nextTrack = nextPipeline.stream.getAudioTracks()[0];
-      nextTrack.enabled = !voiceMuted.value;
-      const replacements = [];
-      for (const peer of peers.values()) {
-        const sender = peer.connection.getSenders().find((item) => item.track === previousTrack || item.track?.kind === "audio");
-        if (sender) replacements.push(sender.replaceTrack(nextTrack));
-        else peer.connection.addTrack(nextTrack, nextPipeline.stream);
-      }
-      await Promise.allSettled(replacements);
-      if (stream !== rawVoiceStream) { destroyVoicePipeline(nextPipeline); return; }
-
-      voicePipeline = nextPipeline;
-      localVoiceStream = nextPipeline.stream;
-      destroyVoicePipeline(previousPipeline);
-    } finally {
-      if (stream === rawVoiceStream) voiceProcessing.value = false;
-    }
-  }
-
   function stopVoiceCapture() {
     voiceCaptureRequest = null;
     voiceStarting.value = false;
     voiceProcessing.value = false;
-    destroyVoicePipeline(voicePipeline);
+    const pipeline = voicePipeline;
     voicePipeline = null;
     localVoiceStream = null;
+    destroyVoicePipeline(pipeline);
     rawVoiceStream?.getTracks().forEach((track) => track.stop());
     rawVoiceStream = null;
   }
@@ -1454,7 +1551,19 @@ export function useWatchRoom() {
       });
       if (voiceCaptureRequest !== request) { stream.getTracks().forEach((track) => track.stop()); return; }
       rawVoiceStream = stream;
-      await rebuildVoicePipeline();
+      await configureRawVoiceTrack();
+      if (voiceCaptureRequest !== request) return;
+      const pipeline = createVoicePipeline(stream);
+      voicePipeline = pipeline;
+      localVoiceStream = pipeline.stream;
+      await pipeline.context.resume();
+      if (voiceCaptureRequest !== request) return;
+      try {
+        await setVoiceNoiseSuppression(pipeline, noiseSuppressionEnabled.value);
+      } catch {
+        if (voiceCaptureRequest !== request) return;
+        reportVoiceNoiseSuppressionUnavailable();
+      }
       if (voiceCaptureRequest !== request) return;
       voiceJoined.value = true;
       voiceMuted.value = false;
@@ -1505,17 +1614,19 @@ export function useWatchRoom() {
   async function toggleNoiseSuppression(event) {
     if (voiceProcessing.value) return;
     const previous = noiseSuppressionEnabled.value;
-    noiseSuppressionEnabled.value = event.target.checked;
-    localStorage.setItem("watch-noise-suppression", String(noiseSuppressionEnabled.value));
-    if (!voiceJoined.value) return;
+    const enabled = event.target.checked;
+    noiseSuppressionEnabled.value = enabled;
+    localStorage.setItem("watch-noise-suppression", String(enabled));
+    const pipeline = voicePipeline;
+    if (!voiceJoined.value || !pipeline) return;
 
     try {
-      await rebuildVoicePipeline();
-      showToast(noiseSuppressionEnabled.value ? "麦克风降噪已开启" : "麦克风降噪已关闭");
+      await setVoiceNoiseSuppression(pipeline, enabled);
+      if (pipeline === voicePipeline) showToast(enabled ? "麦克风降噪已开启" : "麦克风降噪已关闭");
     } catch {
+      if (pipeline !== voicePipeline) return;
       noiseSuppressionEnabled.value = previous;
       localStorage.setItem("watch-noise-suppression", String(previous));
-      await configureRawVoiceTrack();
       showToast("麦克风设置更新失败");
     }
   }
@@ -1753,11 +1864,9 @@ export function useWatchRoom() {
       const version = lineRequestVersion;
       const url = mediaUrl.value;
       lineLabel.value = message.lines.find(line => line.current)?.name || lineLabel.value;
-      Promise.all(message.lines.map(async line => {
-        try { await checkMediaAvailability(line.url); return line; } catch { return null; }
-      })).then(lines => {
+      prioritizeMediaLines(message.lines).then(lines => {
         if (version !== lineRequestVersion || url !== mediaUrl.value || message.roomId !== roomId.value || disposed) return;
-        availableLines.value = lines.filter(Boolean); linesLoading.value = false;
+        availableLines.value = lines; linesLoading.value = false;
       });
     }
     if (message.type === "line-error") { linesLoading.value = false; showToast(message.error); }
@@ -1916,13 +2025,15 @@ export function useWatchRoom() {
     showToast("房间链接已复制");
   }
 
-  function resumeRemoteAudio() {
-    if (!voiceJoined.value) return;
-    if (voiceError.value === "点击页面后恢复语音") voiceError.value = "";
-    for (const audio of remoteAudios.values()) audio.play().catch(() => {});
+  async function resumeRemoteAudio() {
+    if (!voiceJoined.value || retryingAudioPlayback.value) return;
+    retryingAudioPlayback.value = true;
+    try {
+      await Promise.all([...blockedAudios].map((peerId) => playRemoteAudio(peerId, remoteAudios.get(peerId))));
+    } finally {
+      retryingAudioPlayback.value = false;
+    }
   }
-
-  document.addEventListener("pointerdown", resumeRemoteAudio, { capture: true });
 
   document.addEventListener("visibilitychange", visibilityChanged);
   window.addEventListener("offline", visibilityChanged);
@@ -1945,7 +2056,6 @@ export function useWatchRoom() {
     clearTimeout(typingTimer);
     clearTimeout(toastTimer);
     destroyHls();
-    document.removeEventListener("pointerdown", resumeRemoteAudio, { capture: true });
     document.removeEventListener("visibilitychange", visibilityChanged);
     window.removeEventListener("offline", visibilityChanged);
     window.removeEventListener("online", reconnectWhenOnline);
@@ -2046,8 +2156,13 @@ export function useWatchRoom() {
     videoMuted,
     voiceError,
     voiceJoined,
+    audioPlaybackBlocked,
+    retryingAudioPlayback,
+    resumeRemoteAudio,
     voiceMuted,
     voiceProcessing,
+    voiceRetryAvailable,
+    retryVoiceConnection,
     voiceStarting,
     voiceStatus,
     volume,

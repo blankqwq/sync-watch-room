@@ -25,6 +25,7 @@ test("HTTP responses, offline state, timeout and codec errors keep their own rea
     const result = describeHlsError({ ...network, response: { code: status } }, media, origin);
     assert.equal(result.kind, "http");
     assert.doesNotMatch(result.message, /跨域/);
+    assert.equal(Boolean(result.unavailable), [404, 410].includes(status));
   }
   assert.equal(describeHlsError(network, media, origin, false).kind, "offline");
   assert.equal(describeHlsError({ ...network, details: "fragLoadTimeOut" }, media, origin).kind, "timeout");

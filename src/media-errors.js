@@ -1,7 +1,7 @@
 export function describeHlsError(data, url, origin, online = true) {
   const status = Number(data.response?.code || data.networkDetails?.status || 0);
   if (status === 403) return { kind: "http", message: "资源站拒绝访问（403），请重试或切换线路" };
-  if ([404, 410].includes(status)) return { kind: "http", message: "这条线路的文件已失效，请切换线路" };
+  if ([404, 410].includes(status)) return { kind: "http", unavailable: true, message: "这条线路的文件已失效，请切换线路" };
   if (status >= 400) return { kind: "http", message: `资源站请求失败（${status}），请重试或切换线路` };
   if (data.type !== "networkError") return { kind: "media", message: "这条 HLS 线路无法播放，请重试或切换线路" };
   if (!online) return { kind: "offline", message: "网络已断开，请连接网络后重试" };

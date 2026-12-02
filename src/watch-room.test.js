@@ -105,18 +105,18 @@ function mountRoom(context, { origin = "https://watch.example.com", cryptoApi = 
   return room;
 }
 
-async function joinTestRoom(room) {
+async function joinTestRoom(room, clientId = "alice") {
   await room.joinRoom();
   const socket = RoomSocket.latest;
   socket.open();
-  acceptTestJoin(socket);
+  acceptTestJoin(socket, false, clientId);
   return socket;
 }
 
-function acceptTestJoin(socket, resumed = false) {
+function acceptTestJoin(socket, resumed = false, clientId = "alice") {
   const now = Date.now();
   socket.receive({
-    type: "joined", clientId: "alice", hostId: "bob", roomId: "ROOM", resumeToken: "room-resume", resumed,
+    type: "joined", clientId, hostId: "bob", roomId: "ROOM", resumeToken: "room-resume", resumed,
     members: [{ id: "alice", name: "Alice" }, { id: "bob", name: "Bob" }],
     state: { mediaUrl: "", paused: true, sequence: 0, serverTime: now, executeAt: now }, messages: [],
   });
@@ -125,6 +125,60 @@ function acceptTestJoin(socket, resumed = false) {
 function reportVoice(socket, peerId, voiceId, muted = false) {
   socket.receive({ type: "voice-state", peerId, enabled: Boolean(voiceId), muted, voiceId });
 }
+
+test("all voice peers keep the same microphone track when noise suppression cannot load", async (context) => {
+  const room = mountRoom(context);
+  const socket = await joinTestRoom(room);
+  await room.toggleVoice();
+  reportVoice(socket, "alice", "alice-voice");
+  reportVoice(socket, "bob", "bob-voice");
+  const [bob] = PeerConnection.instances;
+  const track = bob.getSenders()[0].track;
+  const stop = context.mock.method(track, "stop");
+  const changing = room.toggleNoiseSuppression({ target: { checked: true } });
+  socket.receive({ type: "peer-joined", peer: { id: "charlie", name: "Charlie" } });
+  reportVoice(socket, "charlie", "charlie-voice");
+  await changing;
+  assert.equal(room.noiseSuppressionEnabled.value, false);
+  assert.equal(stop.mock.callCount(), 0);
+  for (const peer of PeerConnection.instances) assert.equal(peer.getSenders()[0].track, track);
+  room.toggleVoice();
+  assert.equal(stop.mock.callCount(), 1);
+});
+
+test("remote audio retry only clears the participants that started playing", async (context) => {
+  const room = mountRoom(context);
+  const socket = await joinTestRoom(room);
+  const audios = new Map();
+  document.createElement = () => ({
+    dataset: {}, remove() {}, allowed: false, attempts: 0,
+    async play() {
+      audios.set(this.dataset.peerId, this);
+      this.attempts += 1;
+      if (!this.allowed) throw new DOMException("Playback blocked", "NotAllowedError");
+    },
+  });
+  socket.receive({ type: "peer-joined", peer: { id: "charlie", name: "Charlie" } });
+  await room.toggleVoice();
+  reportVoice(socket, "alice", "alice-voice");
+  reportVoice(socket, "bob", "bob-voice");
+  reportVoice(socket, "charlie", "charlie-voice");
+  for (const peer of PeerConnection.instances) {
+    peer.setState("connected");
+    peer.dispatchEvent(Object.assign(new Event("track"), { streams: [testAudioStream()] }));
+  }
+  await new Promise(setImmediate);
+  assert.equal(room.audioPlaybackBlocked.value, true);
+  audios.get("bob").allowed = true;
+  await room.resumeRemoteAudio();
+  assert.equal(room.audioPlaybackBlocked.value, true);
+  assert.equal(room.voiceStatus.value, "远端语音尚未播放");
+  audios.get("charlie").allowed = true;
+  await room.resumeRemoteAudio();
+  assert.equal(room.audioPlaybackBlocked.value, false);
+  assert.equal(audios.get("bob").attempts, 2);
+  assert.equal(audios.get("charlie").attempts, 3);
+});
 
 test("an HTTP room stays joined when crypto.randomUUID is unavailable", async (context) => {
   const room = mountRoom(context, {
@@ -261,4 +315,63 @@ test("WebRTC tolerates a brief disconnect and bounds recovery to an ICE restart 
   replacement.setState("failed");
   context.mock.timers.tick(15000);
   assert.equal(requests().length, 2);
+  assert.equal(room.voiceRetryAvailable.value, true);
+  assert.match(room.voiceStatus.value, /重试/);
+  context.mock.timers.tick(30000);
+  assert.equal(PeerConnection.instances.length, 2);
+
+  room.retryVoiceConnection();
+  room.retryVoiceConnection();
+  assert.equal(room.voiceRetryAvailable.value, false);
+  context.mock.timers.tick(1);
+  assert.equal(requests().length, 3);
+  await respondToIceRequest();
+  assert.equal(replacement.connectionState, "closed");
+  assert.equal(PeerConnection.instances.length, 3);
+  const recovered = PeerConnection.instances[2];
+  assert.equal(recovered.getSenders()[0].track, peer.getSenders()[0].track);
+  assert.equal(socket.sent.filter((message) => message.type === "voice-state" && message.enabled).length, 1);
+  recovered.setState("connected");
+  assert.equal(room.voiceRetryAvailable.value, false);
+  assert.equal(room.voiceStatus.value, "语音中");
+});
+
+test("the voice responder can retry after a silent initiator and ignores an obsolete replacement", async (context) => {
+  const room = mountRoom(context);
+  const socket = await joinTestRoom(room, "bob");
+  await room.toggleVoice();
+  reportVoice(socket, "alice", "alice-first");
+  reportVoice(socket, "bob", "bob-first");
+  const [peer] = PeerConnection.instances;
+  const track = peer.getSenders()[0].track;
+  const signals = () => socket.sent.filter((message) => message.type === "signal");
+  peer.setState("failed");
+  context.mock.timers.tick(1);
+  assert.equal(signals().at(-1).data.rebuild, true);
+  assert.equal(room.voiceRetryAvailable.value, false);
+  context.mock.timers.tick(15000);
+  assert.equal(room.voiceRetryAvailable.value, true);
+  assert.equal(signals().length, 1);
+
+  room.retryVoiceConnection();
+  const request = signals().at(-1).data;
+  assert.ok(request.retryId);
+  socket.receive({ type: "signal", from: "alice", data: {
+    voicePair: request.voicePair, reset: true, generation: "obsolete", previousGeneration: "missing",
+  } });
+  assert.equal(PeerConnection.instances.length, 1);
+  socket.receive({ type: "signal", from: "alice", data: {
+    voicePair: request.voicePair, reset: true, generation: "retry", previousGeneration: "missing", retryId: request.retryId,
+  } });
+  assert.equal(peer.connectionState, "closed");
+  assert.equal(PeerConnection.instances.length, 2);
+  const replacement = PeerConnection.instances[1];
+  assert.equal(replacement.getSenders()[0].track, track);
+
+  context.mock.timers.tick(15000);
+  assert.equal(room.voiceRetryAvailable.value, true);
+  peer.setState("connected");
+  assert.equal(room.voiceRetryAvailable.value, true);
+  replacement.setState("connected");
+  assert.equal(room.voiceRetryAvailable.value, false);
 });

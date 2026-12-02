@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { checkMediaAvailability, isMediaUnavailable, isResourceUnavailable, registerMediaResource, clearMediaFailure } from "./media-availability.js";
+import { checkMediaAvailability, isMediaUnavailable, isResourceUnavailable, registerMediaResource, clearMediaFailure, prioritizeMediaLines, selectMediaLine } from "./media-availability.js";
 
 function mockFetch(context, handler) {
   const original = globalThis.fetch;
@@ -67,9 +67,32 @@ test("timeouts, access restrictions and CORS probe failures do not blacklist med
   for (const cause of [403, 500, new TypeError("Failed to fetch"), new DOMException("Timed out", "TimeoutError")]) {
     response = typeof cause === "number" ? new Response("Denied", { status: cause }) : cause;
     const url = `https://media.example.com/uncertain-${typeof cause === "number" ? cause : cause.name}.m3u8`;
-    await checkMediaAvailability(url);
+    assert.equal(await checkMediaAvailability(url), "unverified");
     assert.equal(isMediaUnavailable(url), false);
   }
+});
+
+test("a verified alternative outranks a blocked manifest and repeated checks reuse the short-lived result", async context => {
+  const blocked = { url: "https://media.example.com/blocked.m3u8" };
+  const missing = { url: "https://media.example.com/missing.m3u8" };
+  const playable = { url: "https://media.example.com/playable.m3u8" };
+  const requests = [];
+  mockFetch(context, async address => {
+    requests.push(address);
+    if (address === blocked.url) return new Response("Denied", { status: 403 });
+    if (address === missing.url) return new Response("Missing", { status: 404 });
+    return new Response(address === playable.url ? playlist : "fragment");
+  });
+
+  assert.deepEqual(await selectMediaLine([blocked, missing, playable]), { ...playable, probe: "verified" });
+  assert.deepEqual(await prioritizeMediaLines([blocked, missing, playable]), [
+    { ...playable, probe: "verified" }, { ...blocked, probe: "unverified" },
+  ]);
+  assert.equal(requests.filter(address => address === blocked.url).length, 1);
+  assert.equal(isMediaUnavailable(blocked.url), false);
+  clearMediaFailure(blocked.url);
+  assert.deepEqual(await selectMediaLine([blocked]), { ...blocked, probe: "unverified" });
+  assert.equal(requests.filter(address => address === blocked.url).length, 2);
 });
 
 test("manual retry clears a confirmed failure and probes using ordinary GET requests", async context => {

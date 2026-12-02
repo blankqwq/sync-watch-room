@@ -12,7 +12,11 @@ export function markMediaUnavailable(url) {
   failures.set(url, Date.now() + 10 * 60 * 1000);
 }
 export function clearMediaFailure(url) { failures.delete(url); checked.delete(url); }
-export function markMediaAvailable(url) { failures.delete(url); checked.set(url, Date.now() + 60000); }
+function cacheProbe(url, status, duration) {
+  if (checked.size >= 500 && !checked.has(url)) checked.delete(checked.keys().next().value);
+  checked.set(url, { status, expiresAt: Date.now() + duration });
+}
+export function markMediaAvailable(url) { failures.delete(url); cacheProbe(url, "verified", 60000); }
 function unavailable(message) { return Object.assign(new Error(message), { unavailable: true }); }
 function responseError(response) {
   return [404, 410].includes(response.status) ? unavailable(`HLS 文件已失效 (${response.status})`) : new Error(`HLS 请求失败 (${response.status})`);
@@ -83,22 +87,45 @@ async function probeHls(url, signal, depth = 0) {
 }
 
 export async function checkMediaAvailability(url) {
-  if (!/\.m3u8(?:$|[?#])/i.test(url || "")) return;
+  if (!/\.m3u8(?:$|[?#])/i.test(url || "")) return "direct";
   if (isMediaUnavailable(url)) throw unavailable("已跳过无法加载的 HLS 线路，请选择其他线路，或在播放器重试");
-  if ((checked.get(url) || 0) > Date.now()) return;
+  const cached = checked.get(url);
+  if (cached?.expiresAt > Date.now()) return cached.status;
   if (pending.has(url)) return pending.get(url);
   const task = (async () => {
     try {
       await probeHls(url, AbortSignal.timeout(8000));
-      if (checked.size >= 500) checked.delete(checked.keys().next().value);
       markMediaAvailable(url);
+      return "verified";
     } catch (cause) {
       // Timeouts, CORS and access restrictions do not prove that the media is invalid.
-      if (!cause.unavailable || globalThis.navigator?.onLine === false) return;
+      if (globalThis.navigator?.onLine === false) return "unverified";
+      if (!cause.unavailable) {
+        cacheProbe(url, "unverified", 30000);
+        return "unverified";
+      }
       markMediaUnavailable(url);
       throw unavailable("这个 HLS 资源已失效，已跳过，请选择其他线路或资源");
     } finally { pending.delete(url); }
   })();
   pending.set(url, task);
   return task;
+}
+
+async function probeMediaLine(line) {
+  try { return { ...line, probe: await checkMediaAvailability(line.url) }; }
+  catch { return null; }
+}
+
+export async function prioritizeMediaLines(lines) {
+  const candidates = await Promise.all(lines.map(probeMediaLine));
+  return candidates.filter(Boolean).sort((a, b) => Number(a.probe === "unverified") - Number(b.probe === "unverified"));
+}
+
+export async function selectMediaLine([first, ...alternatives]) {
+  if (!first) return null;
+  const primary = await probeMediaLine(first);
+  if (primary && primary.probe !== "unverified") return primary;
+  const [fallback] = await prioritizeMediaLines(alternatives);
+  return fallback?.probe === "unverified" ? primary || fallback : fallback || primary;
 }

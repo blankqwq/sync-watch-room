@@ -3,7 +3,7 @@ import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { X, Film, ListVideo, Play, LayoutGrid, List } from "lucide-vue-next";
 import CoverImage from "./CoverImage.vue";
 import { requestJson } from "./api.js";
-import { checkMediaAvailability, isMediaUnavailable, isResourceUnavailable, registerMediaResource } from "./media-availability.js";
+import { checkMediaAvailability, isMediaUnavailable, isResourceUnavailable, prioritizeMediaLines, registerMediaResource } from "./media-availability.js";
 
 const props = defineProps({
   sources: { type: Array, default: () => [] },
@@ -46,10 +46,10 @@ async function load(parameters) {
       if (!detail.value) throw new Error("未找到资源详情");
       registerMediaResource(detail.value.id, detail.value.episodes.map(episode => episode.url));
       const firstEpisodes = [...new Set(detail.value.episodes.map(episode => episode.source))].map(line => detail.value.episodes.find(episode => episode.source === line));
-      await Promise.all(firstEpisodes.map(episode => checkMediaAvailability(episode.url).catch(() => {})));
+      const ordered = await prioritizeMediaLines(firstEpisodes);
       if (requestController.signal.aborted || disposed) return;
       if (!lines.value.length) throw new Error("这个资源没有可加载的线路，已跳过");
-      selectedLine.value = lines.value[0] || "";
+      selectedLine.value = ordered[0]?.source ?? lines.value[0] ?? "";
       await nextTick();
       detailDialog.value?.showModal();
     } else {
