@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import {
   ArrowRight,
   Clapperboard,
@@ -9,12 +9,15 @@ import {
   Maximize,
   MessageCircle,
   Mic,
+  MicOff,
   Pause,
+  PhoneOff,
   Play,
   Plus,
   Send,
   SlidersHorizontal,
   Users,
+  Volume1,
   Volume2,
   VolumeX,
   Wifi,
@@ -85,6 +88,7 @@ const {
   messages,
   microphoneGain,
   networkLabel,
+  voiceRouteDiagnostics,
   networkTone,
   notifyTyping,
   playerPaused,
@@ -109,6 +113,11 @@ const {
   videoFrame,
   videoMuted,
   voiceError,
+  voiceConnectionSummary,
+  localVoiceLevel,
+  speakingPeers,
+  getPeerVoiceVolume,
+  setPeerVoiceVolume,
   audioPlaybackBlocked,
   retryingAudioPlayback,
   resumeRemoteAudio,
@@ -359,6 +368,12 @@ watch(accountSignedOut, (value) => {
 const currentMember = computed(() => memberList.value.find((member) => member.id === clientId.value));
 const voiceMemberCount = computed(() => memberList.value.filter((member) => member.voiceEnabled).length);
 const playButtonLabel = computed(() => waitingForPeers.value ? roomHealth.value.label : playerPaused.value ? "播放" : "暂停");
+const progressPercent = computed(() => {
+  if (!duration.value || !Number.isFinite(duration.value)) return "0%";
+  return `${Math.min(100, Math.max(0, (displayedTime.value / duration.value) * 100)).toFixed(2)}%`;
+});
+const volumePercent = computed(() => `${Math.round((videoMuted.value ? 0 : volume.value) * 100)}%`);
+const unreadChatCount = ref(0);
 const mobileBufferLabel = computed(() => {
   const playback = currentMember.value?.playback;
   if (!playback || playback.mediaUrl !== mediaUrl.value) return "缓存 --";
@@ -367,6 +382,28 @@ const mobileBufferLabel = computed(() => {
   if (playback.bufferedAhead > 0) return `可播 ${playback.bufferedAhead.toFixed(1)}s`;
   return playback.buffering ? "缓冲中" : "缓存检测中";
 });
+
+function togglePeerVoiceMute(peerId) {
+  setPeerVoiceVolume(peerId, getPeerVoiceVolume(peerId) > 0 ? 0 : 100);
+}
+
+function handleRoomKeydown(event) {
+  if (!joined.value || event.repeat || event.metaKey || event.ctrlKey || event.altKey) return;
+  const target = event.target;
+  if (target && (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT", "BUTTON"].includes(target.tagName))) return;
+  if (document.querySelector("dialog[open]")) return;
+  if (event.code === "Space" && canControl.value) {
+    event.preventDefault();
+    togglePlay();
+  } else if (event.key === "m" || event.key === "M") {
+    toggleVideoMute();
+  } else if (event.key === "f" || event.key === "F") {
+    enterFullscreen();
+  }
+}
+
+onMounted(() => window.addEventListener("keydown", handleRoomKeydown));
+onBeforeUnmount(() => window.removeEventListener("keydown", handleRoomKeydown));
 
 function openMediaDialog() {
   mediaName.value = mediaTitle.value === "尚未添加视频" ? "" : mediaTitle.value;
@@ -416,9 +453,21 @@ function formatChatTime(timestamp) {
   return new Date(timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
+watch(activeTab, (tab) => {
+  if (tab === "chat") unreadChatCount.value = 0;
+});
+watch(joined, (value) => {
+  if (!value) unreadChatCount.value = 0;
+});
 watch(
   () => messages.value.length,
-  async () => {
+  async (nextLength, prevLength) => {
+    if (joined.value && activeTab.value !== "chat" && nextLength > (prevLength || 0)) {
+      const latest = messages.value[nextLength - 1];
+      if (latest && latest.type !== "system" && latest.senderId !== clientId.value) {
+        unreadChatCount.value = Math.min(99, unreadChatCount.value + 1);
+      }
+    }
     await nextTick();
     if (messagesContainer.value) messagesContainer.value.scrollTop = messagesContainer.value.scrollHeight;
   },
@@ -427,14 +476,16 @@ watch(
 
 <template>
   <main class="app-shell">
-    <header class="topbar" :class="{ 'home-topbar': !joined && !adminOpen }">
+    <header class="topbar" :class="{ 'home-topbar': !joined && !adminOpen, 'room-topbar': joined }">
       <a class="brand" href="/" :aria-label="`${siteSettings.name}首页`">
         <span class="brand-mark brand-image"><AppIcon :src="siteSettings.icon" /></span>
         <span class="brand-name">{{ siteSettings.name }} <small>WATCH TOGETHER</small></span>
       </a>
       <div v-if="joined" class="room-meta">
-        <span class="status-dot" :class="{ connected }" aria-hidden="true"></span>
-        <span class="room-connection-status" role="status">房间{{ connectionLabel }}</span>
+        <span class="room-status-pill" role="status">
+          <span class="status-dot" :class="{ connected }" aria-hidden="true"></span>
+          <span class="room-connection-status">{{ connectionLabel }}</span>
+        </span>
         <button class="room-code" type="button" title="复制房间链接" @click="copyRoomLink">
           <Copy :size="13" />
           <span>房间 {{ roomId }}</span>
@@ -492,6 +543,7 @@ watch(
             ref="videoElement"
             playsinline
             preload="auto"
+            @dblclick="enterFullscreen"
             @error="handleMediaError"
             @timeupdate="updatePlayerState"
             @loadedmetadata="updatePlayerState(); handlePlaybackReady()"
@@ -548,6 +600,7 @@ watch(
             min="0"
             :max="duration || 100"
             :value="displayedTime"
+            :style="{ '--range-progress': progressPercent }"
             step="0.01"
             aria-label="播放进度"
             :disabled="!canControl"
@@ -555,43 +608,21 @@ watch(
             @change="seek"
           />
           <span class="time">{{ formatTime(duration) }}</span>
-          <button class="icon-button" type="button" :title="videoMuted ? '取消静音' : '静音'" :aria-label="videoMuted ? '取消静音' : '静音'" @click="toggleVideoMute">
+          <button class="icon-button" type="button" :title="videoMuted ? '取消静音 (M)' : '静音 (M)'" :aria-label="videoMuted ? '取消静音' : '静音'" @click="toggleVideoMute">
             <VolumeX v-if="videoMuted" :size="17" />
             <Volume2 v-else :size="17" />
           </button>
-          <input class="volume" type="range" min="0" max="1" :value="volume" step="0.05" aria-label="音量" @input="changeVolume" />
-          <button id="fullscreenButton" class="icon-button" type="button" title="全屏" aria-label="全屏" @click="enterFullscreen">
+          <input class="volume" type="range" min="0" max="1" :value="videoMuted ? 0 : volume" :style="{ '--range-progress': volumePercent }" step="0.05" aria-label="音量" @input="changeVolume" />
+          <button id="fullscreenButton" class="icon-button" type="button" title="全屏 (F)" aria-label="全屏" @click="enterFullscreen">
             <Maximize :size="17" />
           </button>
         </div>
 
         <div class="media-bar">
-          <div class="media-actions">
-            <span v-if="voiceJoined || voiceStarting || voiceError" class="voice-status" :class="{ error: voiceError || audioPlaybackBlocked || voiceRetryAvailable }" role="status">{{ voiceStatus }}</span>
-            <div class="voice-control">
-              <button v-if="audioPlaybackBlocked" class="secondary-button" type="button" :disabled="retryingAudioPlayback" @click="resumeRemoteAudio">恢复语音播放</button>
-              <button v-if="voiceRetryAvailable" class="secondary-button" type="button" @click="retryVoiceConnection">重新连接语音</button>
-              <label v-if="voiceJoined" class="mic-switch">
-                <input type="checkbox" :checked="!voiceMuted" @change="toggleMicrophone" />
-                <span class="switch-track" aria-hidden="true"></span>
-                <span>麦克风</span>
-              </label>
-              <button class="icon-button mic-settings-button" type="button" title="麦克风设置" aria-label="麦克风设置" @click="openMicrophoneDialog">
-                <SlidersHorizontal :size="16" />
-              </button>
-              <button class="secondary-button icon-text" type="button" :disabled="voiceStarting" @click="toggleVoice">
-                <Mic :size="15" />
-                <span>{{ voiceJoined ? "退出语音" : "加入语音" }}</span>
-              </button>
-            </div>
-            <button v-if="isHost" class="secondary-button icon-text" type="button" @click="openMediaDialog">
-              <Plus :size="15" />
-              <span>添加片源</span>
-            </button>
-          </div>
           <div class="media-title">
             <span class="media-label">正在播放</span>
-            <div class="media-name-row"><span v-if="mediaUrl" class="playing-cover"><CoverImage :src="mediaPoster" :title="mediaTitle" compact /></span>
+            <div class="media-name-row">
+              <span v-if="mediaUrl" class="playing-cover"><CoverImage :src="mediaPoster" :title="mediaTitle" compact /></span>
               <strong>{{ mediaTitle }}</strong>
               <span v-if="mediaUrl" class="format-badge">{{ mediaFormat }}</span>
             </div>
@@ -606,6 +637,46 @@ watch(
               </div>
             </div>
           </div>
+
+          <div class="media-actions">
+            <div class="voice-pill" :class="{ active: voiceJoined, error: Boolean(voiceError || audioPlaybackBlocked || voiceRetryAvailable) }">
+              <div v-if="voiceJoined || voiceStarting || voiceError || audioPlaybackBlocked || voiceRetryAvailable" class="voice-pill-meta">
+                <span class="voice-status" :class="{ error: voiceError || audioPlaybackBlocked || voiceRetryAvailable }" role="status">{{ voiceStatus }}</span>
+                <span v-if="voiceConnectionSummary" class="voice-route-badge" :class="voiceConnectionSummary.tone">
+                  {{ voiceConnectionSummary.label }}
+                </span>
+              </div>
+              <div class="voice-control">
+                <button v-if="audioPlaybackBlocked" class="secondary-button voice-alert-btn" type="button" :disabled="retryingAudioPlayback" @click="resumeRemoteAudio">恢复语音播放</button>
+                <button v-if="voiceRetryAvailable" class="secondary-button voice-alert-btn" type="button" @click="retryVoiceConnection">重新连接</button>
+                <label v-if="voiceJoined" class="mic-switch" :class="{ speaking: speakingPeers.has(clientId) && !voiceMuted }">
+                  <input type="checkbox" :checked="!voiceMuted" @change="toggleMicrophone" />
+                  <span class="switch-track" aria-hidden="true"></span>
+                  <Mic v-if="!voiceMuted" :size="13" />
+                  <MicOff v-else :size="13" />
+                  <span>{{ voiceMuted ? "已静音" : "麦克风" }}</span>
+                </label>
+                <button class="icon-button mic-settings-button" type="button" title="麦克风设置" aria-label="麦克风设置" @click="openMicrophoneDialog">
+                  <SlidersHorizontal :size="15" />
+                </button>
+                <button
+                  class="icon-text voice-toggle-btn"
+                  :class="voiceJoined ? 'voice-leave-btn' : 'primary-button'"
+                  type="button"
+                  :disabled="voiceStarting"
+                  @click="toggleVoice"
+                >
+                  <PhoneOff v-if="voiceJoined" :size="14" />
+                  <Mic v-else :size="15" />
+                  <span>{{ voiceJoined ? "退出语音" : "加入语音" }}</span>
+                </button>
+              </div>
+            </div>
+            <button v-if="isHost" class="secondary-button icon-text" type="button" @click="openMediaDialog">
+              <Plus :size="15" />
+              <span>添加片源</span>
+            </button>
+          </div>
         </div>
         <section v-if="mediaUrl" class="room-playlist">
           <div class="playlist-heading"><div><ListVideo :size="17" /><strong>{{ playlist.length > 1 ? playlistTitle || '选集' : '播放设置' }}</strong><span v-if="playlist.length > 1">{{ playlistIndex + 1 }} / {{ playlist.length }}</span></div><div class="playlist-tools"><label v-if="qualityLevels.length > 1" class="quality-picker"><span>画质</span><select :value="selectedQuality" aria-label="播放画质" @change="changeQuality"><option :value="-1">自动</option><option v-for="level in qualityLevels" :key="level.index" :value="level.index">{{ level.label }}</option></select><small v-if="currentQualityLabel">当前 {{ currentQualityLabel }}</small></label><span v-else class="quality-note">{{ qualitySummary }}</span><button class="secondary-button icon-text" type="button" :disabled="!isHost" @click="openLines"><Radio :size="15" />{{ lineLabel }} · 切换</button><label v-if="playlist.length > 1" class="admin-checkbox"><input v-model="autoAdvance" type="checkbox" :disabled="!isHost" @change="changeAutoAdvance" /><span>自动续播</span></label><button v-if="playlist.length > 1" class="secondary-button icon-text" type="button" :disabled="!isHost || playlistIndex >= playlist.length - 1" @click="selectPlaylistItem(playlistIndex + 1, !playerPaused)"><SkipForward :size="14" />下一集</button></div></div>
@@ -618,15 +689,23 @@ watch(
           <button class="tab" :class="{ active: activeTab === 'chat' }" type="button" @click="activeTab = 'chat'">
             <MessageCircle :size="15" />
             <span>聊天</span>
+            <span v-if="unreadChatCount > 0" class="tab-unread-badge">{{ unreadChatCount > 99 ? "99+" : unreadChatCount }}</span>
           </button>
           <button class="tab" :class="{ active: activeTab === 'members' }" type="button" @click="activeTab = 'members'">
             <Users :size="15" />
             <span>成员 {{ memberList.length }}</span>
+            <span v-if="voiceMemberCount > 0" class="tab-voice-pill" :title="`${voiceMemberCount} 人在语音中`">
+              <Mic :size="10" />{{ voiceMemberCount }}
+            </span>
           </button>
         </div>
 
         <div v-show="activeTab === 'chat'" class="tab-panel active">
           <div ref="messagesContainer" v-memo="[messages, messages.length, clientId]" class="messages">
+            <div v-if="!messages.length" class="chat-empty">
+              <MessageCircle :size="24" />
+              <span>发送一条消息，开始边看边聊</span>
+            </div>
             <article
               v-for="message in messages"
               :key="message.id"
@@ -634,46 +713,73 @@ watch(
               :class="{ own: message.senderId === clientId, system: message.type === 'system' }"
             >
               <template v-if="message.type === 'system'">
-                <span>{{ message.text }}</span>
-                <time>{{ formatChatTime(message.sentAt) }}</time>
+                <span class="system-pill">{{ message.text }} · <time>{{ formatChatTime(message.sentAt) }}</time></span>
               </template>
               <template v-else>
                 <div class="message-heading">
                   <strong>{{ message.senderName }}</strong>
                   <span>{{ formatChatTime(message.sentAt) }}</span>
                 </div>
-                <p>{{ message.text }}</p>
+                <p class="message-bubble">{{ message.text }}</p>
               </template>
             </article>
           </div>
           <div class="typing">{{ typingText }}</div>
           <form class="chat-form" @submit.prevent="sendChat">
             <input v-model="chatText" maxlength="500" autocomplete="off" placeholder="说点什么…" @input="notifyTyping" />
-            <button type="submit" title="发送" aria-label="发送"><Send :size="18" /></button>
+            <button type="submit" :disabled="!chatText.trim()" title="发送" aria-label="发送"><Send :size="17" /></button>
           </form>
         </div>
 
         <div v-if="activeTab === 'members'" class="tab-panel active members">
-          <div>
-            <div v-for="member in memberList" :key="member.id" class="member">
-              <span class="avatar">{{ member.name.slice(0, 1).toUpperCase() }}</span>
+          <div class="member-list">
+            <div v-for="member in memberList" :key="member.id" class="member" :class="{ speaking: speakingPeers.has(member.id) }">
+              <span class="avatar" :class="{ speaking: speakingPeers.has(member.id) }">{{ member.name.slice(0, 1).toUpperCase() }}</span>
               <div class="member-details">
                 <div class="member-heading-row">
                   <span class="member-name">{{ member.id === clientId ? `${member.name}（你）` : member.name }}</span>
                   <span v-if="member.id === hostId" class="host-badge">房主</span>
-                  <span v-if="member.voiceEnabled" class="voice-badge" :class="{ muted: member.voiceMuted }">
-                    {{ member.voiceMuted ? "已静音" : "已加入语音" }}
+                  <span v-if="member.voiceEnabled" class="voice-badge" :class="{ muted: member.voiceMuted, speaking: speakingPeers.has(member.id) && !member.voiceMuted }">
+                    {{ member.voiceMuted ? "已静音" : speakingPeers.has(member.id) ? "说话中" : "语音中" }}
                   </span>
                 </div>
                 <div class="member-metrics">
                   <span>{{ playbackLabel(member) }}</span>
                   <template v-if="voiceJoined && member.voiceEnabled && voiceMemberCount > 1">
                     <span class="network-metric" :class="networkTone(member)">
-                      <Mic :size="11" />语音 {{ networkLabel(member) }}
+                      <Mic :size="11" />{{ networkLabel(member) }}
                     </span>
-                    <span v-if="member.network?.packetLoss >= 1">近 6 秒语音丢包 {{ Math.round(member.network.packetLoss) }}%</span>
+                    <span v-if="member.network?.packetLoss >= 1" class="loss-metric">丢包 {{ Math.round(member.network.packetLoss) }}%</span>
                   </template>
                 </div>
+                <div v-if="voiceJoined && member.voiceEnabled && member.id !== clientId" class="peer-volume-row">
+                  <button
+                    class="peer-volume-mute"
+                    type="button"
+                    :title="getPeerVoiceVolume(member.id) > 0 ? '静音该成员' : '取消静音'"
+                    :aria-label="getPeerVoiceVolume(member.id) > 0 ? `静音 ${member.name}` : `取消静音 ${member.name}`"
+                    @click="togglePeerVoiceMute(member.id)"
+                  >
+                    <VolumeX v-if="getPeerVoiceVolume(member.id) === 0" :size="13" />
+                    <Volume1 v-else :size="13" />
+                  </button>
+                  <input
+                    class="peer-volume-slider"
+                    type="range"
+                    min="0"
+                    max="100"
+                    step="5"
+                    :value="getPeerVoiceVolume(member.id)"
+                    :style="{ '--range-progress': `${getPeerVoiceVolume(member.id)}%` }"
+                    :aria-label="`${member.name} 语音音量`"
+                    @input="(event) => setPeerVoiceVolume(member.id, event.target.value)"
+                  />
+                  <span class="peer-volume-value">{{ getPeerVoiceVolume(member.id) }}%</span>
+                </div>
+                <details v-if="voiceJoined && voiceRouteDiagnostics.has(member.id)" class="voice-route-details">
+                  <summary>{{ voiceRouteDiagnostics.get(member.id).reason }}</summary>
+                  <div>本机到该成员的直连检查 · 已发请求 {{ voiceRouteDiagnostics.get(member.id).requestsSent ?? '未知' }} · 收到响应 {{ voiceRouteDiagnostics.get(member.id).responsesReceived ?? '未知' }}</div>
+                </details>
                 <div v-if="mediaUrl" class="buffer-meter" aria-hidden="true">
                   <span :style="{ width: `${bufferBarValue(member)}%` }"></span>
                 </div>
@@ -689,24 +795,33 @@ watch(
   <div ref="remoteAudioContainer" hidden></div>
   <AccountDialog ref="accountDialog" @authenticated="authenticated" />
   <dialog ref="joinDialog" class="room-entry-dialog" @close="sharedRoomInvite = false" @click="event => { if (event.target === joinDialog) joinDialog.close(); }"><form @submit.prevent="enterRoom"><div class="dialog-heading"><h2>加入房间</h2><button class="icon-button" type="button" aria-label="关闭加入房间" @click="joinDialog.close()"><X :size="18" /></button></div><p v-if="sharedRoomInvite" class="form-note">是否加入房间 {{ joinRoomId }}？确认后将与房间成员同步观看。</p><label><span>房间码</span><input v-model="joinRoomId" maxlength="8" pattern="[A-Za-z0-9]{1,8}" autocomplete="off" placeholder="输入朋友分享的房间码" required /></label><label><span>昵称</span><input v-model="joinName" maxlength="20" autocomplete="nickname" required /></label><button class="primary-button" type="submit" :disabled="joining">{{ joining ? '连接中…' : '加入房间' }}</button><button v-if="sharedRoomInvite" class="secondary-button" type="button" @click="joinDialog.close()">暂不加入</button><button v-else class="text-button" type="button" :disabled="joining" @click="createEmptyRoom">创建空房间</button></form></dialog>
-  <dialog ref="lineDialog" class="resource-detail-dialog" @click="event => { if (event.target === lineDialog) lineDialog.close(); }"><div class="resource-detail"><div class="dialog-heading"><div><span class="eyebrow">保留进度，继续观看</span><h2>切换播放线路</h2></div><button class="icon-button" type="button" aria-label="关闭线路选择" @click="lineDialog.close()"><X :size="18" /></button></div><p class="admin-muted">分集顺序不变，所有房间成员会一起切换。</p><p v-if="linesLoading" class="empty-note">正在寻找可用线路…</p><p v-else-if="!availableLines.length" class="empty-note">暂时没有其他可用线路。</p><div class="episode-grid"><button v-for="line in availableLines" :key="line.id" class="episode-button" type="button" :disabled="line.current" @click="chooseLine(line)">{{ line.name }}{{ line.current ? ' · 当前' : line.probe === 'unverified' ? ' · 待验证' : '' }}<ArrowRight :size="14" /></button></div></div></dialog>
+  <dialog ref="lineDialog" class="resource-detail-dialog" :class="{ 'dark-dialog': joined }" @click="event => { if (event.target === lineDialog) lineDialog.close(); }"><div class="resource-detail"><div class="dialog-heading"><div><span class="eyebrow">保留进度，继续观看</span><h2>切换播放线路</h2></div><button class="icon-button" type="button" aria-label="关闭线路选择" @click="lineDialog.close()"><X :size="18" /></button></div><p class="admin-muted">分集顺序不变，所有房间成员会一起切换。</p><p v-if="linesLoading" class="empty-note">正在寻找可用线路…</p><p v-else-if="!availableLines.length" class="empty-note">暂时没有其他可用线路。</p><div class="episode-grid"><button v-for="line in availableLines" :key="line.id" class="episode-button" type="button" :disabled="line.current" @click="chooseLine(line)">{{ line.name }}{{ line.current ? ' · 当前' : line.probe === 'unverified' ? ' · 待验证' : '' }}<ArrowRight :size="14" /></button></div></div></dialog>
 
   <dialog ref="seriesDialog" class="resource-detail-dialog" @click="event => { if (event.target === seriesDialog) seriesDialog.close(); }"><div v-if="selectedSeries" class="resource-detail"><div class="dialog-heading"><div><span class="eyebrow">选集</span><h2>{{ selectedSeries.title }}</h2></div><button class="icon-button" type="button" aria-label="关闭选集" @click="seriesDialog.close()"><X :size="18" /></button></div><p class="admin-muted">{{ selectedSeries.description || '选择一集，开启你的放映室。' }}</p><span class="series-detail-cover"><CoverImage :src="selectedSeries.poster" :title="selectedSeries.title" compact /></span><div class="episode-grid"><button v-for="(item, index) in selectedSeries.items" :key="item.id" class="episode-button" type="button" :disabled="joining || checkingResource" @click="openSeries(selectedSeries, index)"><span>{{ index + 1 }}</span>{{ item.title }}</button></div></div></dialog>
 
 
-  <dialog ref="microphoneDialog" class="mic-settings-dialog" @click="closeMicrophoneDialogOnBackdrop">
+  <dialog ref="microphoneDialog" class="mic-settings-dialog" :class="{ 'dark-dialog': joined }" @click="closeMicrophoneDialogOnBackdrop">
     <form method="dialog" @submit.prevent="closeMicrophoneDialog">
       <div class="dialog-heading">
         <div>
-          <span class="eyebrow">音频处理</span>
+          <span class="eyebrow">P2P 语音处理 · Opus FEC/DTX</span>
           <h2><Mic :size="20" />麦克风设置</h2>
         </div>
         <button class="icon-button" type="button" title="关闭" aria-label="关闭麦克风设置" @click="closeMicrophoneDialog"><X :size="18" /></button>
       </div>
+      <div v-if="voiceJoined" class="mic-level-card">
+        <div class="mic-level-heading">
+          <span>{{ voiceMuted ? "麦克风已静音" : "实时输入电平" }}</span>
+          <span v-if="voiceConnectionSummary" class="voice-route-badge" :class="voiceConnectionSummary.tone">{{ voiceConnectionSummary.label }}</span>
+        </div>
+        <div class="mic-level-track" role="meter" aria-label="麦克风输入音量" :aria-valuenow="localVoiceLevel" aria-valuemin="0" aria-valuemax="100">
+          <span class="mic-level-fill" :class="{ active: localVoiceLevel >= 8 }" :style="{ width: `${localVoiceLevel}%` }"></span>
+        </div>
+      </div>
       <label class="settings-toggle">
         <span class="setting-copy">
           <strong>麦克风降噪</strong>
-          <small>RNNoise 实时处理</small>
+          <small>RNNoise 实时人声降噪</small>
         </span>
         <span class="setting-switch">
           <input
@@ -720,7 +835,7 @@ watch(
       </label>
       <label class="gain-control">
         <span class="gain-heading">
-          <span>麦克风音量</span>
+          <span>麦克风增益</span>
           <output>{{ microphoneGain === 0 ? "静音" : `${microphoneGain}%` }}</output>
         </span>
         <input
@@ -729,14 +844,15 @@ watch(
           max="250"
           step="10"
           :value="microphoneGain"
+          :style="{ '--range-progress': `${(microphoneGain / 250) * 100}%` }"
           aria-label="麦克风音量"
           :aria-valuetext="microphoneGain === 0 ? '静音' : `${microphoneGain}%`"
           @input="changeMicrophoneGain"
         />
         <span class="gain-scale" aria-hidden="true">
           <small>静音</small>
-          <small>原始</small>
-          <small>放大</small>
+          <small>原始 100%</small>
+          <small>放大 250%</small>
         </span>
       </label>
       <div class="dialog-actions">
@@ -745,7 +861,7 @@ watch(
     </form>
   </dialog>
 
-  <dialog ref="mediaDialog">
+  <dialog ref="mediaDialog" :class="{ 'dark-dialog': joined }">
     <form method="dialog" @submit.prevent="submitMedia">
       <div class="dialog-heading">
         <div>

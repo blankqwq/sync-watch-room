@@ -99,9 +99,9 @@ Compose 默认暴露 TCP/UDP `3478` 和 UDP `49160-49200`，云安全组与主�
 
 ### 在 TCP 443 上启用 TURN/TLS
 
-1. 将 TURN 域名的可信证书链和私钥存为主机目录里的 `fullchain.pem` 和 `privkey.pem`，为容器用户（`65534:65533`）授予目录和文件的访问权限。若使用符号链接，目标文件也须在挂载目录内可见。
-2. 初次部署可给 `npm run deploy --` 传入 `--turn-tls-cert-dir /path/to/turn-certs`。已有部署可直接在 `.env` 设置 `TURN_TLS_CERT_DIR=/path/to/turn-certs`，并在 `TURN_URLS` 中追加 `turns:turn.example.com:443?transport=tcp`，保留 `3478` 的 UDP 和 TCP 地址。
-3. 放行 TCP `443`。部署命令会根据证书目录自动加载 `compose.turn-tls.yaml`。已有部署设置完后运行 `npm run deploy`。
+1. 将 TURN 域名的可信证书链和私钥存为主机目录里的 `fullchain.pem` 和 `privkey.pem`，为容器用户（`65534:65533`）授予目录和文件的访问权限。若使用符号链接（如 Let's Encrypt 的 `live/` 指向 `../../archive/`），目标文件也须在挂载目录内可见，建议在续期钩子中将实体文件复制到独立证书目录。
+2. 初次部署时，`scripts/setup-env.sh` 会自动检查 `/etc/letsencrypt/live/<TURN 域名>`，找到证书后默认在 `443` 端口开启 TURN/TLS 并写入 `turns:` 地址；也可显式传入 `--turn-tls-cert-dir /path/to/turn-certs`（或 `--no-turn-tls` 禁用）。已有部署可直接在 `.env` 设置 `TURN_TLS_CERT_DIR=/path/to/turn-certs`，并在 `TURN_URLS` 中追加 `turns:turn.example.com:443?transport=tcp`，保留 `3478` 的 UDP 和 TCP 地址。
+3. 放行 TCP `443`。部署命令 `npm run deploy` 会自动运行配置校验（`scripts/verify-deploy.sh --pre`），根据证书目录加载 `compose.turn-tls.yaml`，并在启动后验证 `/healthz`、`/readyz`、STUN 与 TURN/TLS 握手。也可以随时运行 `npm run deploy:verify` 或 `npm run deploy -- --verify-only` 单独检查配置。
 
 这个配置直接发布 coturn 的 TLS 监听。如果站点 HTTPS 代理已占用 TCP `443`，可将 TURN 放在单独的公网地址，并通过 `TURN_TLS_BIND` 绑定对应的主机地址。也可以用 `TURN_TLS_PORT` 发布到其他端口，同时调整 `TURN_URLS` 中的端口。普通 HTTP 反向代理路由无法转发 TURN/TLS。更换证书文件后，重启 `turn` 服务。
 

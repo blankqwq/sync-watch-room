@@ -7,10 +7,14 @@ env_file="$project_root/.env"
 watch_domain=""
 turn_domain=""
 turn_tls_cert_dir=""
+turn_tls_bind="0.0.0.0"
+turn_tls_port="443"
+disable_turn_tls="false"
 public_ip=""
 app_port="8088"
 turn_secret=""
 force="false"
+letsencrypt_live_dir="${LETSENCRYPT_LIVE_DIR:-/etc/letsencrypt/live}"
 
 usage() {
   cat <<'EOF'
@@ -19,7 +23,11 @@ Usage: scripts/setup-env.sh [options]
 Options:
   --domain DOMAIN          Public watch-room domain, for example watch.example.com
   --turn-domain DOMAIN     Public TURN domain, for example turn.example.com
-  --turn-tls-cert-dir DIR  Host directory containing fullchain.pem and privkey.pem (optional, TCP 443)
+  --turn-tls-cert-dir DIR  Host directory containing fullchain.pem and privkey.pem
+                           (defaults to /etc/letsencrypt/live/<turn-domain> if present)
+  --turn-tls-bind IP       Host IP to bind TURN/TLS port (default: 0.0.0.0)
+  --turn-tls-port PORT     Host TCP port for TURN/TLS (default: 443)
+  --no-turn-tls            Disable automatic TURN/TLS detection
   --public-ip IPV4         Server public IPv4; empty enables automatic detection
   --app-port PORT          Local frontend port used by Nginx (default: 8088)
   --secret SECRET          Existing TURN shared secret; generated when omitted
@@ -42,6 +50,18 @@ while [ "$#" -gt 0 ]; do
     --turn-tls-cert-dir)
       turn_tls_cert_dir=${2:-}
       shift 2
+      ;;
+    --turn-tls-bind)
+      turn_tls_bind=${2:-}
+      shift 2
+      ;;
+    --turn-tls-port)
+      turn_tls_port=${2:-}
+      shift 2
+      ;;
+    --no-turn-tls)
+      disable_turn_tls="true"
+      shift
       ;;
     --public-ip)
       public_ip=${2:-}
@@ -114,10 +134,29 @@ esac
 case "$turn_domain" in
   ""|*[!A-Za-z0-9.-]*|.*|*.) echo "Invalid TURN domain: $turn_domain" >&2; exit 1 ;;
 esac
+if [ "$disable_turn_tls" = "true" ]; then
+  turn_tls_cert_dir=""
+elif [ -z "$turn_tls_cert_dir" ]; then
+  candidate_cert_dir="$letsencrypt_live_dir/$turn_domain"
+  if [ -r "$candidate_cert_dir/fullchain.pem" ] && [ -r "$candidate_cert_dir/privkey.pem" ]; then
+    turn_tls_cert_dir="$candidate_cert_dir"
+  fi
+fi
+
 case "$turn_tls_cert_dir" in
   *"'"*|*[[:cntrl:]]*) echo "Invalid TURN TLS certificate directory" >&2; exit 1 ;;
   ""|/*) ;;
   *) echo "TURN TLS certificate directory must be an absolute path" >&2; exit 1 ;;
+esac
+case "$turn_tls_port" in
+  ""|*[!0-9]*) echo "Invalid TURN TLS port: $turn_tls_port" >&2; exit 1 ;;
+esac
+if [ "$turn_tls_port" -lt 1 ] || [ "$turn_tls_port" -gt 65535 ]; then
+  echo "TURN TLS port must be between 1 and 65535" >&2
+  exit 1
+fi
+case "$turn_tls_bind" in
+  ""|*[!0-9.:a-fA-F]*) echo "Invalid TURN TLS bind address: $turn_tls_bind" >&2; exit 1 ;;
 esac
 case "$public_ip" in
   *[!0-9.]*|.*|*.) echo "Invalid public IPv4: $public_ip" >&2; exit 1 ;;
@@ -199,7 +238,7 @@ fi
 
 turn_urls="turn:$turn_domain:3478?transport=udp,turn:$turn_domain:3478?transport=tcp"
 if [ -n "$turn_tls_cert_dir" ]; then
-  turn_urls="$turn_urls,turns:$turn_domain:443?transport=tcp"
+  turn_urls="$turn_urls,turns:$turn_domain:$turn_tls_port?transport=tcp"
 fi
 
 umask 077
@@ -241,6 +280,8 @@ TURN_RELAY_IP=
 TURN_DETECT_EXTERNAL_IP=$detect_external_ip
 TURN_MAX_BPS=1048576
 TURN_TLS_CERT_DIR='$turn_tls_cert_dir'
+TURN_TLS_BIND=$turn_tls_bind
+TURN_TLS_PORT=$turn_tls_port
 EOF
 
 mv "$temp_file" "$env_file"
@@ -250,4 +291,11 @@ chmod 600 "$env_file"
 echo "Created $env_file"
 echo "Watch origin: https://$watch_domain"
 echo "TURN endpoint: $turn_domain:3478"
+if [ -n "$turn_tls_cert_dir" ]; then
+  echo "TURN/TLS endpoint: turns:$turn_domain:$turn_tls_port?transport=tcp (certs: $turn_tls_cert_dir)"
+elif [ "$disable_turn_tls" = "true" ]; then
+  echo "TURN/TLS: disabled (--no-turn-tls)"
+else
+  echo "TURN/TLS: disabled (no certificate found at $letsencrypt_live_dir/$turn_domain)"
+fi
 if [ "$env_file" = "$project_root/.env" ]; then echo "Deploy: sh scripts/deploy.sh"; fi

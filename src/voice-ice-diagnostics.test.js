@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { summarizeVoiceIce } from "./voice-ice-diagnostics.js";
+import { describeVoiceIce, summarizeVoiceIce } from "./voice-ice-diagnostics.js";
 
 const local = { id: "local-host-id", type: "local-candidate", candidateType: "host", protocol: "udp", address: "192.0.2.5" };
 const remote = { id: "remote-address-id", type: "remote-candidate", candidateType: "srflx", protocol: "udp", address: "198.51.100.1" };
@@ -29,7 +29,7 @@ test("prefers the transport's selected TURN pair and explains an unused successf
     selectionSource: "transport",
     localTypes: ["host", "relay"],
     remoteTypes: ["srflx"],
-    directChecks: { status: "succeeded-not-selected", succeeded: 1, failed: 0, inProgress: 0, waiting: 0, frozen: 0 },
+    directChecks: { status: "succeeded-not-selected", succeeded: 1, failed: 0, inProgress: 0, waiting: 0, frozen: 0, requestsSent: null, responsesReceived: null },
     pair: { local: "relay", remote: "srflx", protocol: "udp", relayProtocol: "tls" },
   });
   assert.deepEqual(summarizeVoiceIce(reports(local, selected, transport, relay, remote, direct)).details, summary.details);
@@ -61,4 +61,34 @@ test("distinguishes direct checks from relay checks and incomplete stats", () =>
   assert.equal(summarizeVoiceIce(reports(local, remote)).details.directChecks.status, "no-evidence");
   assert.equal(summarizeVoiceIce(reports(relay, remote, pair("relay-failed", "failed", relay))).details.directChecks.status, "no-evidence");
   assert.equal(summarizeVoiceIce(new Map()).details.route, "待定");
+});
+
+test("sums complete direct check counters and ignores relay and unclassified pairs", () => {
+  const first = { ...pair("direct-first", "failed"), requestsSent: 5, responsesReceived: 0 };
+  const second = { ...pair("direct-second", "in-progress"), requestsSent: 2, responsesReceived: 0 };
+  const relayed = { ...pair("relayed", "succeeded", relay, true), requestsSent: 200, responsesReceived: 100 };
+  const unclassified = { ...pair("unclassified", "failed"), localCandidateId: "unavailable", requestsSent: 100, responsesReceived: 100 };
+  const check = (...pairs) => summarizeVoiceIce(reports(local, remote, relay, ...pairs)).details.directChecks;
+  assert.deepEqual(check(first, second, relayed, unclassified), {
+    status: "in-progress", succeeded: 0, failed: 1, inProgress: 1, waiting: 0, frozen: 0, requestsSent: 7, responsesReceived: 0,
+  });
+  assert.equal(check(first, { ...second, requestsSent: undefined }).requestsSent, null);
+  assert.equal(check(first, { ...second, responsesReceived: -2 }).responsesReceived, null);
+  assert.equal(check(relayed, unclassified).responsesReceived, null);
+});
+
+test("explains selected paths and observed checks without guessing why a path failed", () => {
+  const describe = (route, status) => describeVoiceIce({ route, directChecks: { status } });
+  assert.equal(describe("P2P", "selected"), "当前选中的语音路径是 P2P 直连。");
+  assert.match(describe("TURN", "succeeded-not-selected"), /通过检测，当前未选用/);
+  assert.match(describe("TURN", "failed"), /已观测到直连检测失败/);
+  assert.match(describe("TURN", "in-progress"), /直连检测仍在进行/);
+  assert.match(describe("TURN", "pending"), /正在等待检测/);
+  assert.match(describe("TURN", "no-evidence"), /暂无直连检测结果/);
+  const noReply = { route: "TURN", directChecks: { status: "in-progress", requestsSent: 7, responsesReceived: 0 } };
+  assert.match(describeVoiceIce(noReply), /本机已发送直连探测，当前统计中尚无响应/);
+  noReply.directChecks.responsesReceived = null;
+  assert.doesNotMatch(describeVoiceIce(noReply), /尚无响应/);
+  assert.match(describe("待定", "succeeded"), /暂未确认选中的路径/);
+  assert.equal(describeVoiceIce(null), "语音路径尚未确定，暂无直连检测结果。");
 });

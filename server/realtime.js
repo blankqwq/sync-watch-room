@@ -554,7 +554,17 @@ export function attachRealtimeServer(server, config, logger, createIceServers, c
         const signal = { type: "signal", from: session.id, data: message.data };
         if (target.socket.readyState === WebSocket.OPEN) send(target.socket, signal);
         else {
-          if (target.pendingSignals.length >= 32) target.pendingSignals.shift();
+          if (target.pendingSignals.length >= 128) {
+            const candidateIndex = target.pendingSignals.findIndex((item) => (
+              Boolean(item?.data?.candidate)
+              && !item.data.description
+              && !item.data.reset
+              && !item.data.retryId
+              && !item.data.rebuild
+            ));
+            if (candidateIndex >= 0) target.pendingSignals.splice(candidateIndex, 1);
+            else target.pendingSignals.shift();
+          }
           target.pendingSignals.push(signal);
         }
         return;

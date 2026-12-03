@@ -162,6 +162,8 @@ Direct peer connections do not send voice through the room server. When direct c
 
 To investigate routing, open the browser console and filter for `语音 ICE` before joining voice. Each local peer connection logs changes to the route, candidate types, and direct connectivity checks. `directChecks.status` distinguishes failed checks, a successful direct candidate pair that was not selected, and missing evidence. `selectionSource` shows whether the transport identified the selected pair or the browser exposed a single successful nominated pair. The console also reports candidate gathering errors by service type and code.
 
+The Members tab explains the voice path from your browser to each voice participant. Expand the explanation to see the requests sent and responses received across the direct candidate pairs in the current sample. Missing counters appear as unknown.
+
 ## Production Deployment
 
 The repository includes separate production services for the Vue frontend, Node.js signaling backend, PostgreSQL database, and coturn relay, plus an Nginx WebSocket reverse proxy, health checks, graceful shutdown, and a Docker Compose definition.
