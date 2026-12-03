@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -82,6 +82,12 @@ function clockPong(socket) {
 function setVoice({ socket, response: joined }, enabled, muted = false) {
   const response = message(socket, "voice-state", (update) => update.peerId === joined.clientId);
   socket.send(JSON.stringify({ type: "voice-state", enabled, muted }));
+  return response;
+}
+
+function requestIceServers(socket, requestId) {
+  const response = message(socket, "ice-servers", (update) => update.requestId === requestId);
+  socket.send(JSON.stringify({ type: "ice-servers", requestId }));
   return response;
 }
 
@@ -202,6 +208,228 @@ test("a short WebSocket reconnect preserves the host, voice state and peer signa
   follower.socket.send(JSON.stringify({ type: "signal", target: clientId, data }));
   assert.deepEqual(await relayed, { type: "signal", from: follower.response.clientId, data });
   assert.deepEqual(peerChanges, []);
+});
+
+test("Cloudflare TURN credentials are issued on demand and cached separately for each voice member", async (context) => {
+  const originalFetch = globalThis.fetch;
+  const ttl = 300;
+  const token = randomUUID();
+  let calls = 0;
+  let blocked = null;
+  let upstreamFailure = false;
+  context.mock.method(globalThis, "fetch", async (input, options) => {
+    if (new URL(input).hostname !== "rtc.live.cloudflare.com") return originalFetch(input, options);
+    const request = ++calls;
+    if (blocked) await blocked;
+    if (upstreamFailure) return new Response(token, { status: 502 });
+    assert.equal(options.method, "POST");
+    assert.deepEqual(JSON.parse(options.body), { ttl });
+    return Response.json({ iceServers: [
+      { urls: ["stun:stun.cloudflare.com:3478"] },
+      { urls: ["turns:turn.cloudflare.com:443?transport=tcp"], username: `temporary-${request}`, credential: `pass-${request}` },
+    ] }, { status: 201 });
+  });
+
+  const server = await fixture(context, {
+    TURN_PROVIDER: "cloudflare",
+    CLOUDFLARE_TURN_KEY_ID: "test-key",
+    CLOUDFLARE_TURN_API_TOKEN: token,
+    TURN_CREDENTIAL_TTL_SECONDS: String(ttl),
+  });
+  const readiness = (await request(server, "/readyz")).data;
+  assert.equal(readiness.turnConfigured, true);
+  assert.equal(readiness.turnProvider, "cloudflare");
+  assert.ok(!JSON.stringify(readiness).includes(token));
+  assert.equal(calls, 0);
+
+  const owner = await register(server);
+  const guest = await register(server);
+  const roomId = "CLOUDF";
+  const host = await enter(server, owner.cookie, { roomId });
+  const follower = await enter(server, guest.cookie, { roomId });
+  const anonymous = await enter(server, "", { roomId }, "join-error");
+  assert.equal(anonymous.response.code, 401);
+  for (const { response } of [host, follower]) {
+    assert.equal(response.turnProvider, "cloudflare");
+    assert.equal(response.iceServersExpiresAt, 0);
+    assert.ok(response.iceServers.length);
+    assert.ok(response.iceServers.every((entry) => entry.urls.every((url) => url.startsWith("stun:") && url.includes("stun.cloudflare.com"))));
+  }
+  for (const { socket } of [anonymous, follower]) {
+    const denied = await requestIceServers(socket, "denied");
+    assert.ok(denied.error);
+    assert.equal(denied.iceServers, undefined);
+  }
+  assert.equal(calls, 0);
+
+  await setVoice(host, true);
+  assert.equal(calls, 0);
+  let now = Date.now();
+  context.mock.method(Date, "now", () => now);
+  let release;
+  blocked = new Promise((resolve) => { release = resolve; });
+  const concurrent = Promise.all([requestIceServers(host.socket, "first"), requestIceServers(host.socket, "second")]);
+  await clockPong(host.socket);
+  release();
+  blocked = null;
+  const [first, second] = await concurrent;
+  assert.equal(calls, 1);
+  assert.deepEqual(first.iceServers.find((entry) => entry.credential), {
+    urls: ["turns:turn.cloudflare.com:443?transport=tcp"], username: "temporary-1", credential: "pass-1",
+  });
+  assert.deepEqual(first.iceServers, second.iceServers);
+  assert.equal(first.iceServersExpiresAt, now + ttl * 1000);
+  assert.equal(second.iceServersExpiresAt, first.iceServersExpiresAt);
+
+  const cached = await requestIceServers(host.socket, "cached");
+  assert.deepEqual(cached.iceServers, first.iceServers);
+  assert.equal(cached.iceServersExpiresAt, first.iceServersExpiresAt);
+  assert.equal(calls, 1);
+  await setVoice(follower, true);
+  const separate = await requestIceServers(follower.socket, "separate");
+  assert.equal(calls, 2);
+  assert.notDeepEqual(separate.iceServers, first.iceServers);
+
+  now = first.iceServersExpiresAt - 59000;
+  const refreshed = await requestIceServers(host.socket, "refresh");
+  assert.equal(calls, 3);
+  assert.notDeepEqual(refreshed.iceServers, first.iceServers);
+  assert.equal(refreshed.iceServersExpiresAt, now + ttl * 1000);
+
+  now = separate.iceServersExpiresAt + 1;
+  upstreamFailure = true;
+  const failed = await requestIceServers(follower.socket, "upstream-failure");
+  assert.equal(calls, 4);
+  assert.ok(failed.error);
+  assert.ok(!JSON.stringify(failed).includes(token));
+  const delivered = message(follower.socket, "chat", ({ message: chat }) => chat.text === "Room still connected");
+  host.socket.send(JSON.stringify({ type: "chat", text: "Room still connected" }));
+  assert.equal((await delivered).message.senderId, host.response.clientId);
+});
+
+test("admin TURN settings are masked, survive restart and switch providers without disrupting active voice", async (context) => {
+  const originalFetch = globalThis.fetch;
+  const deploymentSecret = randomUUID();
+  const savedSharedSecret = randomUUID();
+  const cloudflareSecret = randomUUID();
+  const turnUrl = "turn:turn.example.com:3478?transport=udp";
+  const managedUrl = "turns:turn.cloudflare.com:443?transport=tcp";
+  let upstreamCalls = 0;
+  context.mock.method(globalThis, "fetch", async (input, options) => {
+    if (new URL(input).hostname !== "rtc.live.cloudflare.com") return originalFetch(input, options);
+    assert.equal(options.headers.Authorization, `Bearer ${cloudflareSecret}`);
+    upstreamCalls += 1;
+    return Response.json({ iceServers: [{ urls: [managedUrl], username: `temporary-${upstreamCalls}`, credential: "temporary-password" }] });
+  });
+  const server = await fixture(context, { TURN_URLS: turnUrl, TURN_SHARED_SECRET: deploymentSecret });
+  const settingsPath = "/api/admin/turn-settings";
+  const owner = await register(server);
+  const guest = await register(server);
+  assert.equal((await request(server, settingsPath, { cookie: owner.cookie })).status, 401);
+  assert.equal((await request(server, settingsPath, { method: "PUT", body: { turnProvider: "cloudflare" } })).status, 401);
+  const initial = await request(server, settingsPath, { admin: true });
+  assert.equal(initial.status, 200);
+  assert.equal(initial.data.settings.turnProvider, "coturn");
+  assert.equal(initial.data.settings.hasTurnSharedSecret, true);
+
+  let activeHost = await enter(server, owner.cookie, { roomId: "ACTIVE" });
+  const activeGuest = await enter(server, guest.cookie, { roomId: "ACTIVE" });
+  await setVoice(activeHost, true);
+  await setVoice(activeGuest, true);
+  const waitingHost = await enter(server, owner.cookie, { roomId: "WAITING" });
+  const waitingGuest = await enter(server, guest.cookie, { roomId: "WAITING" });
+  const spectator = await enter(server, owner.cookie, { roomId: "WAITING" });
+  await setVoice(waitingHost, true);
+
+  const saved = await request(server, settingsPath, { admin: true, method: "PUT", body: {
+    turnProvider: "cloudflare", cloudflareTurnKeyId: "managed-key", cloudflareTurnApiToken: cloudflareSecret,
+    turnSharedSecret: savedSharedSecret,
+  } });
+  assert.equal(saved.status, 200);
+  assert.equal(saved.data.settings.turnProvider, "cloudflare");
+  assert.equal(saved.data.settings.hasCloudflareTurnApiToken, true);
+  assert.equal(saved.data.settings.hasTurnSharedSecret, true);
+  const retained = await request(server, settingsPath, { admin: true, method: "PUT", body: { cloudflareTurnApiToken: "", turnSharedSecret: "" } });
+  assert.equal(retained.status, 200);
+  assert.deepEqual(retained.data.settings, saved.data.settings);
+
+  const fresh = await enter(server, owner.cookie, { roomId: "FRESH" });
+  const health = await request(server, "/readyz");
+  const publicSettings = await request(server, "/api/settings");
+  assert.equal(fresh.response.turnProvider, "cloudflare");
+  assert.equal(health.data.turnProvider, "cloudflare");
+  const exposed = JSON.stringify([initial.data, saved.data, retained.data, fresh.response, health.data, publicSettings.data]);
+  for (const secret of [deploymentSecret, savedSharedSecret, cloudflareSecret]) assert.ok(!exposed.includes(secret));
+  for (const field of ["turnSharedSecret", "cloudflareTurnApiToken"]) assert.ok(!Object.hasOwn(saved.data.settings, field));
+
+  const replacedConnection = once(activeHost.socket, "close");
+  activeHost = await enter(server, owner.cookie, { roomId: "ACTIVE", reconnect: true, resumeToken: activeHost.response.resumeToken });
+  await replacedConnection;
+  assert.equal(activeHost.response.resumed, true);
+  assert.equal(activeHost.response.turnProvider, "coturn");
+  const pinned = await requestIceServers(activeHost.socket, "pinned");
+  const local = pinned.iceServers.find((entry) => entry.credential);
+  assert.deepEqual(local.urls, [turnUrl]);
+  assert.equal(local.credential, createHmac("sha1", deploymentSecret).update(local.username).digest("base64"));
+  assert.equal(upstreamCalls, 0);
+
+  const invitedId = waitingGuest.response.clientId;
+  const observers = [waitingHost.socket, waitingGuest.socket, spectator.socket].map((socket) => {
+    const packets = [];
+    const receive = (data) => {
+      const value = JSON.parse(data);
+      if (value.type === "turn-settings" || (value.type === "voice-state" && value.peerId === invitedId)) packets.push(value);
+    };
+    socket.on("message", receive);
+    return { socket, packets, receive };
+  });
+  try {
+    const notices = [waitingHost.socket, spectator.socket].map((socket) => message(socket, "voice-state", ({ peerId }) => peerId === invitedId));
+    await Promise.all([...notices, setVoice(waitingGuest, true)]);
+    for (const { packets } of observers.slice(0, 2)) {
+      assert.deepEqual(packets.map(({ type }) => type), ["turn-settings", "voice-state"]);
+      assert.equal(packets[0].turnProvider, "cloudflare");
+      assert.ok(packets[0].iceServers.length);
+      assert.ok(packets[0].turnRevision);
+    }
+    assert.equal(observers[0].packets[0].turnRevision, observers[1].packets[0].turnRevision);
+    assert.deepEqual(observers[2].packets.map(({ type }) => type), ["voice-state"]);
+  } finally {
+    for (const { socket, receive } of observers) socket.off("message", receive);
+  }
+  const managed = await requestIceServers(waitingGuest.socket, "managed");
+  assert.deepEqual(managed.iceServers.find((entry) => entry.credential).urls, [managedUrl]);
+
+  await setVoice(activeGuest, false);
+  const released = await requestIceServers(activeHost.socket, "released");
+  assert.deepEqual(released.iceServers.find((entry) => entry.credential).urls, [managedUrl]);
+  assert.equal(upstreamCalls, 2);
+
+  await server.restart();
+  const restored = await request(server, settingsPath, { admin: true });
+  assert.equal(restored.status, 200);
+  assert.deepEqual(restored.data.settings, retained.data.settings);
+  const fromDisk = await enter(server, owner.cookie, { roomId: "RELOADED" });
+  const reloadedGuest = await enter(server, guest.cookie, { roomId: "RELOADED" });
+  assert.equal(fromDisk.response.turnProvider, "cloudflare");
+  await setVoice(fromDisk, true);
+  await setVoice(reloadedGuest, true);
+  const persisted = await requestIceServers(fromDisk.socket, "persisted");
+  assert.deepEqual(persisted.iceServers.find((entry) => entry.credential).urls, [managedUrl]);
+  assert.equal(upstreamCalls, 3);
+
+  const switchedBack = await request(server, settingsPath, { admin: true, method: "PUT", body: { turnProvider: "coturn", turnSharedSecret: "" } });
+  assert.equal(switchedBack.status, 200);
+  assert.equal(switchedBack.data.settings.hasCloudflareTurnApiToken, true);
+  const left = message(fromDisk.socket, "peer-left");
+  reloadedGuest.socket.send(JSON.stringify({ type: "leave" }));
+  assert.equal((await left).peerId, reloadedGuest.response.clientId);
+  const releasedOnLeave = await requestIceServers(fromDisk.socket, "leave-release");
+  assert.deepEqual(releasedOnLeave.iceServers.find((entry) => entry.credential).urls, [turnUrl]);
+  const back = await enter(server, owner.cookie, { roomId: "BACK" });
+  const savedLocal = back.response.iceServers.find((entry) => entry.credential);
+  assert.equal(back.response.turnProvider, "coturn");
+  assert.equal(savedLocal.credential, createHmac("sha1", savedSharedSecret).update(savedLocal.username).digest("base64"));
 });
 
 test("voice signals only pass between enabled participants and voice IDs change after rejoining", async (context) => {

@@ -6,7 +6,6 @@ cd "$script_dir/.."
 
 verify_only="false"
 skip_verify="false"
-setup_args=""
 
 for argument do
   case "$argument" in
@@ -69,13 +68,25 @@ if [ "$skip_verify" != "true" ]; then
 fi
 
 compose_environment=$(docker compose --env-file .env -f compose.yaml config --environment)
+turn_provider=$(printf '%s\n' "$compose_environment" | awk '/^TURN_PROVIDER=/ { sub(/^[^=]*=/, ""); print; exit }')
 turn_tls_cert_dir=$(printf '%s\n' "$compose_environment" | awk '/^TURN_TLS_CERT_DIR=/ { sub(/^[^=]*=/, ""); print; exit }')
 unset compose_environment
 set -- docker compose --env-file .env -f compose.yaml
-if [ -n "$turn_tls_cert_dir" ]; then
-  set -- "$@" -f compose.turn-tls.yaml
-fi
-"$@" up -d --build --wait
+case "${turn_provider:-coturn}" in
+  coturn)
+    if [ -n "$turn_tls_cert_dir" ]; then
+      set -- "$@" -f compose.turn-tls.yaml
+    fi
+    "$@" up -d --build --wait
+    ;;
+  cloudflare)
+    "$@" up -d --build --wait postgres backend frontend
+    ;;
+  *)
+    echo "TURN_PROVIDER must be coturn or cloudflare" >&2
+    exit 1
+    ;;
+esac
 
 if [ "$skip_verify" != "true" ]; then
   sh scripts/verify-deploy.sh --post

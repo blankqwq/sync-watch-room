@@ -9,7 +9,9 @@ import { enqueueSignal, optimizeVoiceSdp } from "../voice-sdp.js";
 const DEFAULT_ICE_SERVERS = [{ urls: "stun:stun.l.google.com:19302" }];
 const COMMAND_DELAY_MS = 180;
 const MIN_BUFFER_AHEAD_SECONDS = 1.5;
-const ICE_SERVER_REQUEST_TIMEOUT_MS = 5000;
+const ICE_SERVER_REQUEST_TIMEOUT_MS = 6500;
+const TURN_RENEWAL_LEAD_MS = 60000;
+const TURN_REFRESH_BACKOFF_MS = 15000;
 const PEER_DISCONNECTED_GRACE_MS = 4000;
 const PEER_CONNECT_TIMEOUT_MS = 15000;
 const JOIN_TIMEOUT_MS = 8000;
@@ -135,6 +137,12 @@ export function useWatchRoom() {
   let sourceGeneration = 0;
   let sequence = -1;
   let iceServers = BUILD_TIME_ICE_SERVERS;
+  let stunOnlyIceServers = DEFAULT_ICE_SERVERS;
+  let iceServersExpiresAt = 0;
+  let cloudflareTurn = false;
+  let turnRevision = null;
+  let iceServerRetryAt = 0;
+  let renewingVoiceIce = false;
   let iceServerRequest = null;
   let serverOffset = 0;
   let bestClockRtt = Infinity;
@@ -161,6 +169,7 @@ export function useWatchRoom() {
   let toastTimer = null;
 
   const peers = new Map();
+  const voicePeerNetworks = reactive(new Map());
   const voiceRouteDiagnostics = reactive(new Map());
   let voiceConnectionCount = 0;
   const failedVoicePeers = reactive(new Map());
@@ -191,6 +200,7 @@ export function useWatchRoom() {
     return names.length ? `${names.slice(0, 2).join("、")} 正在输入…` : "";
   });
   const voiceRetryAvailable = computed(() => voiceJoined.value && connected.value && failedVoicePeers.size > 0);
+  const hasConnectedVoicePeer = computed(() => [...voicePeerNetworks.values()].some((network) => network.connectionState === "connected"));
   const voiceConnectionSummary = computed(() => {
     if (!voiceJoined.value) return null;
     const self = members.get(clientId.value);
@@ -198,7 +208,9 @@ export function useWatchRoom() {
     const othersInVoice = memberList.value.some((member) => member.id !== clientId.value && member.voiceEnabled);
     if (!othersInVoice || !network) return null;
     if (["failed", "closed", "disconnected"].includes(network.connectionState)) {
-      return { label: network.connectionState === "disconnected" ? "重连中" : "连接异常", tone: "poor", path: network.path, latencyMs: null };
+      const scope = hasConnectedVoicePeer.value ? "部分语音" : "";
+      const label = `${scope}${network.connectionState === "disconnected" ? "重连中" : "连接异常"}`;
+      return { label, tone: "poor", path: network.path, latencyMs: null };
     }
     if (network.connectionState !== "connected") {
       return { label: "协商中…", tone: "checking", path: "checking", latencyMs: null };
@@ -216,9 +228,9 @@ export function useWatchRoom() {
     if (!connected.value) return "等待房间重连";
     const othersInVoice = memberList.value.some((member) => member.id !== clientId.value && member.voiceEnabled);
     if (!othersInVoice) return "等待其他成员加入语音";
-    if (voiceRetryAvailable.value) return "语音连接失败，可重试";
+    if (voiceRetryAvailable.value) return hasConnectedVoicePeer.value ? "部分语音连接失败，可重试" : "语音连接失败，可重试";
     const state = members.get(clientId.value)?.network?.connectionState;
-    if (state === "failed" || state === "disconnected") return "语音正在恢复…";
+    if (state === "failed" || state === "disconnected") return hasConnectedVoicePeer.value ? "部分语音正在恢复…" : "语音正在恢复…";
     if (state !== "connected") return "正在连接语音…";
     if (voiceMuted.value) return "语音中 · 已静音";
     return noiseSuppressionEnabled.value ? "语音中 · RNNoise" : "语音中";
@@ -322,8 +334,13 @@ export function useWatchRoom() {
     };
   }
 
+  function getVoiceNetwork(member) {
+    if (!member) return null;
+    return member.id === clientId.value ? member.network : voicePeerNetworks.get(member.id);
+  }
+
   function networkTone(member) {
-    const network = member?.network;
+    const network = getVoiceNetwork(member);
     if (!network || ["new", "connecting"].includes(network.connectionState)) return "checking";
     if (["disconnected", "failed", "closed"].includes(network.connectionState)) return "poor";
     if ((network.latencyMs ?? 0) >= 300 || (network.packetLoss ?? 0) >= 8) return "poor";
@@ -332,12 +349,13 @@ export function useWatchRoom() {
   }
 
   function networkLabel(member) {
-    const network = member?.network;
-    if (!network) return "检测中";
-    if (network.connectionState === "disconnected") return "连接中断";
-    if (["failed", "closed"].includes(network.connectionState)) return "连接异常";
-    if (network.latencyMs == null) return "检测中";
+    const network = getVoiceNetwork(member);
+    if (!network || ["new", "connecting"].includes(network.connectionState)) return "检测中";
+    const scope = member.id === clientId.value && hasConnectedVoicePeer.value ? "部分语音" : "";
+    if (network.connectionState === "disconnected") return `${scope}连接中断`;
+    if (["failed", "closed"].includes(network.connectionState)) return `${scope}连接异常`;
     const pathLabel = network.path === "relay" ? "TURN" : network.path === "direct" ? "P2P" : "";
+    if (network.latencyMs == null) return `${pathLabel || "语音"} 已连`;
     return `${pathLabel ? `${pathLabel} · ` : ""}${network.latencyMs} ms`;
   }
 
@@ -999,25 +1017,34 @@ export function useWatchRoom() {
   }
 
   function refreshLocalNetwork() {
-    const peerValues = [...peers.values()];
-    if (!peerValues.length) {
-      localNetwork = { latencyMs: null, packetLoss: null, connectionState: failedVoicePeers.size ? "failed" : "new", path: "checking" };
-      return;
-    }
-
-    const states = peerValues.flatMap((peer) => [peer.connection.connectionState, peer.connection.iceConnectionState]);
-    const connectionState = failedVoicePeers.size || states.includes("failed") || states.includes("closed")
-      ? "failed"
-      : states.includes("disconnected")
-        ? "disconnected"
-        : peerValues.every(peerConnected)
-          ? "connected"
-          : "connecting";
-    const latencies = peerValues.filter(peerConnected).map((peer) => peer.latencyMs).filter(Number.isFinite);
     const now = performance.now();
-    const losses = peerValues.filter((peer) => peerConnected(peer) && now - peer.packetLossSampledAt < AUDIO_LOSS_WINDOW_MS)
-      .map((peer) => peer.packetLoss).filter(Number.isFinite);
-    const paths = peerValues.filter(peerConnected).map((peer) => peer.path);
+    for (const peer of peers.values()) {
+      const states = [peer.connection.connectionState, peer.connection.iceConnectionState];
+      const connected = peerConnected(peer);
+      let connectionState = "connecting";
+      if (failedVoicePeers.has(peer.id) || states.includes("failed") || states.includes("closed")) connectionState = "failed";
+      else if (states.includes("disconnected")) connectionState = "disconnected";
+      else if (connected) connectionState = "connected";
+      const latencyMs = connected ? peer.latencyMs : null;
+      const packetLoss = connected && now - peer.packetLossSampledAt < AUDIO_LOSS_WINDOW_MS ? peer.packetLoss : null;
+      const path = connected ? peer.path : "checking";
+      const previous = voicePeerNetworks.get(peer.id);
+      if (previous?.connectionState !== connectionState || previous?.path !== path || previous?.latencyMs !== latencyMs || previous?.packetLoss !== packetLoss) {
+        voicePeerNetworks.set(peer.id, { connectionState, path, latencyMs, packetLoss });
+      }
+    }
+    for (const peerId of failedVoicePeers.keys()) {
+      if (!peers.has(peerId)) voicePeerNetworks.set(peerId, { connectionState: "failed", path: "checking", latencyMs: null, packetLoss: null });
+    }
+    const peerNetworks = [...voicePeerNetworks.values()];
+    const states = peerNetworks.map((network) => network.connectionState);
+    let connectionState = "new";
+    if (states.includes("failed")) connectionState = "failed";
+    else if (states.includes("disconnected")) connectionState = "disconnected";
+    else if (states.length) connectionState = states.every((state) => state === "connected") ? "connected" : "connecting";
+    const latencies = peerNetworks.map((network) => network.latencyMs).filter(Number.isFinite);
+    const losses = peerNetworks.map((network) => network.packetLoss).filter(Number.isFinite);
+    const paths = peerNetworks.map((network) => network.path);
     localNetwork = {
       latencyMs: latencies.length ? Math.round(Math.max(...latencies)) : null,
       packetLoss: losses.length ? Math.max(...losses) : null,
@@ -1028,6 +1055,7 @@ export function useWatchRoom() {
 
   async function updateNetworkStats() {
     if (!peers.size) return;
+    void renewCloudflareVoiceIce();
     await Promise.allSettled([...peers.values()].map((peer) => samplePeerNetwork(peer)));
     refreshLocalNetwork();
     publishMemberStatus();
@@ -1168,40 +1196,145 @@ export function useWatchRoom() {
   }
 
   function handleIceServers(message) {
-    if (iceServerRequest?.id !== message.requestId) return;
-    if (!Array.isArray(message.iceServers)) {
-      finishIceServerRequest(false);
+    if (!iceServerRequest || iceServerRequest.id !== message.requestId || iceServerRequest.socket !== roomSocket) return;
+    if (message.error || !Array.isArray(message.iceServers)
+      || (cloudflareTurn && (!message.iceServers.length || readIceServerExpiry(message) <= estimatedServerTime()))) {
+      failIceServerRequest();
       return;
     }
-    iceServers = message.iceServers.length ? message.iceServers : BUILD_TIME_ICE_SERVERS;
+    loadIceServers(message);
+    iceServerRetryAt = 0;
     finishIceServerRequest(true);
+  }
+
+  function readIceServerExpiry(message) {
+    return Number.isFinite(message.iceServersExpiresAt) && message.iceServersExpiresAt > 0 ? message.iceServersExpiresAt : 0;
+  }
+
+  function loadIceServers(message) {
+    iceServers = Array.isArray(message.iceServers) && message.iceServers.length ? message.iceServers : BUILD_TIME_ICE_SERVERS;
+    iceServersExpiresAt = cloudflareTurn ? readIceServerExpiry(message) : 0;
+    if (!cloudflareTurn) return;
+    stunOnlyIceServers = iceServers.flatMap(({ urls }) => {
+      const stunUrls = [urls].flat().filter((url) => /^stuns?:/i.test(url));
+      return stunUrls.length ? [{ urls: stunUrls }] : [];
+    });
+    if (!stunOnlyIceServers.length) stunOnlyIceServers = DEFAULT_ICE_SERVERS;
+  }
+
+  function applyTurnSettings(message, sameSession) {
+    const nextCloudflareTurn = message.turnProvider === "cloudflare";
+    const nextRevision = Number.isSafeInteger(message.turnRevision) ? message.turnRevision : null;
+    const unchanged = sameSession && cloudflareTurn === nextCloudflareTurn && turnRevision === nextRevision;
+    if (unchanged && cloudflareTurn && iceServersExpiresAt && readIceServerExpiry(message) <= iceServersExpiresAt) return;
+
+    if (!unchanged) finishIceServerRequest(false);
+    cloudflareTurn = nextCloudflareTurn;
+    turnRevision = nextRevision;
+    loadIceServers(message);
+    iceServerRetryAt = 0;
+  }
+
+  function failIceServerRequest() {
+    if (cloudflareTurn) {
+      iceServerRetryAt = Date.now() + TURN_REFRESH_BACKOFF_MS;
+      console.warn("Cloudflare TURN credentials unavailable; using remaining ICE candidates");
+    }
+    finishIceServerRequest(false);
   }
 
   function requestIceServers() {
     if (iceServerRequest) return iceServerRequest.promise;
-    if (!signalingReady()) return Promise.resolve(false);
+    if (!signalingReady() || (cloudflareTurn && Date.now() < iceServerRetryAt)) return Promise.resolve(false);
     const id = createRequestId();
     let resolve;
     const promise = new Promise((done) => { resolve = done; });
-    const timer = setTimeout(() => finishIceServerRequest(false), ICE_SERVER_REQUEST_TIMEOUT_MS);
-    iceServerRequest = { id, promise, resolve, timer };
+    const timer = setTimeout(failIceServerRequest, ICE_SERVER_REQUEST_TIMEOUT_MS);
+    iceServerRequest = { id, socket: roomSocket, promise, resolve, timer };
     send({ type: "ice-servers", requestId: id });
     return promise;
   }
 
-  async function refreshPeerIceServers(peer) {
-    if (!await requestIceServers() || !currentPeer(peer)) return false;
-    if (peer.connection.connectionState !== "closed") {
-      peer.connection.setConfiguration({ ...peer.connection.getConfiguration(), iceServers });
+  function availableIceServers() {
+    return cloudflareTurn && iceServersExpiresAt <= estimatedServerTime() ? stunOnlyIceServers : iceServers;
+  }
+
+  function setPeerIceServers(peer) {
+    if (peer.connection.connectionState === "closed") return true;
+    const servers = availableIceServers();
+    try {
+      if (peer.iceServerList !== servers) {
+        peer.connection.setConfiguration({ ...peer.connection.getConfiguration(), iceServers: servers });
+        peer.iceServerList = servers;
+      }
+      peer.iceServersExpiresAt = servers === iceServers ? iceServersExpiresAt : 0;
+      return true;
+    } catch {
+      console.warn("Could not update WebRTC ICE configuration");
+      return false;
     }
-    return true;
+  }
+
+  async function refreshPeerIceServers(peer) {
+    const activeSocket = roomSocket;
+    if (cloudflareTurn) {
+      if (iceCredentialsExpireSoon()) await requestIceServers();
+    } else if (!await requestIceServers()) {
+      return false;
+    }
+    return currentPeer(peer) && activeSocket === roomSocket && signalingReady() && setPeerIceServers(peer);
   }
 
   function iceCredentialsExpireSoon() {
+    if (cloudflareTurn) return iceServersExpiresAt <= estimatedServerTime() + TURN_RENEWAL_LEAD_MS;
     return iceServers.some(({ username }) => {
       const expires = /^(\d+):/.exec(username || "");
-      return expires && Number(expires[1]) * 1000 <= estimatedServerTime() + 60000;
+      return expires && Number(expires[1]) * 1000 <= estimatedServerTime() + TURN_RENEWAL_LEAD_MS;
     });
+  }
+
+  async function renewCloudflareVoiceIce() {
+    if (!cloudflareTurn || renewingVoiceIce || !signalingReady()) return;
+    const now = estimatedServerTime();
+    const due = [...peers.values()].filter((peer) => peer.initiator && peerConnected(peer)
+      && !peer.iceRestartOffer && !peer.recovering && peer.path !== "direct" && now >= peer.nextTurnRestartAt
+      && peer.connection.signalingState === "stable" && typeof peer.connection.restartIce === "function")
+      .map((peer) => ({
+        peer,
+        deadline: Math.min(...[peer.iceServersExpiresAt, peer.remoteIceServersExpiresAt].filter((expiry) => expiry > 0)),
+      }))
+      .filter(({ deadline }) => deadline <= now + TURN_RENEWAL_LEAD_MS);
+    if (!due.length) return;
+
+    const activeSocket = roomSocket;
+    renewingVoiceIce = true;
+    try {
+      if (iceCredentialsExpireSoon() && !await requestIceServers()) return;
+      if (activeSocket !== roomSocket || !signalingReady()) return;
+      for (const { peer } of due) {
+        if (!currentPeer(peer) || !peerConnected(peer) || peer.iceRestartOffer || peer.recovering
+          || peer.connection.signalingState !== "stable") continue;
+        // The answerer may keep its old lease after an upstream timeout. Give it time to retry.
+        peer.nextTurnRestartAt = now + TURN_REFRESH_BACKOFF_MS;
+        if (!setPeerIceServers(peer)) continue;
+        try {
+          peer.iceRestartOffer = true;
+          peer.connection.restartIce();
+        } catch {
+          peer.iceRestartOffer = false;
+          console.warn("Could not renew the WebRTC TURN allocation");
+        }
+      }
+    } finally {
+      renewingVoiceIce = false;
+    }
+  }
+
+  function sendPeerDescription(peer, restart) {
+    const data = { description: optimizeVoiceSdp(peer.connection.localDescription) };
+    if (restart !== undefined) data.restart = restart;
+    if (cloudflareTurn) data.iceServersExpiresAt = peer.iceServersExpiresAt;
+    sendPeerSignal(peer, data);
   }
 
   function sendPeerSignal(peer, data) {
@@ -1308,12 +1441,11 @@ export function useWatchRoom() {
 
     peer.recovering = true;
     try {
-      const configured = await refreshPeerIceServers(peer);
+      await refreshPeerIceServers(peer);
       if (!currentPeer(peer) || !signalingReady() || (peerConnected(peer) && !peer.rebuildRequested)) return;
       const replace = rebuild || peer.rebuildRequested;
       peer.recoveryAttempts = replace ? 2 : 1;
       peer.rebuildRequested = false;
-      if (!configured) return;
       if (replace) {
         const generation = createRequestId();
         const replacement = createPeer(peer.id, generation);
@@ -1337,11 +1469,12 @@ export function useWatchRoom() {
     if (!peer.initiator && !peer.connection.remoteDescription) return;
     try {
       peer.makingOffer = true;
-      if (!peer.connection.localDescription && iceCredentialsExpireSoon() && !await refreshPeerIceServers(peer)) return;
+      if (!peer.connection.localDescription && (cloudflareTurn || iceCredentialsExpireSoon())) {
+        await refreshPeerIceServers(peer);
+      }
       if (!currentPeer(peer)) return;
       await peer.connection.setLocalDescription();
-      const description = optimizeVoiceSdp(peer.connection.localDescription);
-      sendPeerSignal(peer, { description, restart: peer.iceRestartOffer });
+      sendPeerDescription(peer, peer.iceRestartOffer);
     } catch (error) {
       if (currentPeer(peer)) console.warn("WebRTC negotiation failed", error);
     } finally {
@@ -1375,16 +1508,16 @@ export function useWatchRoom() {
     if (!voicePair || !signalingReady()) return null;
     if (!generation && failedVoicePeers.get(peerId) === voicePair) return null;
     const iceLogLabel = `[语音 ICE #${++voiceConnectionCount}]`;
+    const servers = availableIceServers();
     let connection;
     try {
       connection = new RTCPeerConnection({
-        iceServers,
-        iceCandidatePoolSize: 2,
+        iceServers: servers,
         bundlePolicy: "max-bundle",
         rtcpMuxPolicy: "require",
       });
     } catch {
-      try { connection = new RTCPeerConnection({ iceServers }); }
+      try { connection = new RTCPeerConnection({ iceServers: servers }); }
       catch (error) {
         console.warn(iceLogLabel, "创建语音连接失败", error.name);
         markVoicePeerFailed(peerId, voicePair);
@@ -1396,6 +1529,10 @@ export function useWatchRoom() {
     const peer = {
       id: peerId,
       connection,
+      iceServerList: servers,
+      iceServersExpiresAt: servers === iceServers ? iceServersExpiresAt : 0,
+      remoteIceServersExpiresAt: 0,
+      nextTurnRestartAt: 0,
       iceLogLabel,
       lastIceLog: "",
       initiator,
@@ -1465,6 +1602,7 @@ export function useWatchRoom() {
   }
 
   function closePeer(peerId) {
+    voicePeerNetworks.delete(peerId);
     voiceRouteDiagnostics.delete(peerId);
     const failed = failedVoicePeers.delete(peerId);
     speakingPeers.delete(peerId);
@@ -1508,11 +1646,12 @@ export function useWatchRoom() {
     peer.incomingSignals = peer.incomingSignals.then(() => applyPeerSignal(peer, data));
   }
 
-  async function applyPeerSignal(peer, { description, candidate, restart }) {
+  async function applyPeerSignal(peer, data) {
     if (!currentPeer(peer)) return;
+    const { description, candidate, restart } = data;
     try {
       if (description) {
-        if (description.type === "offer" && (restart || (!peer.connection.remoteDescription && iceCredentialsExpireSoon()))) {
+        if (description.type === "offer" && (restart || (!peer.connection.remoteDescription && (cloudflareTurn || iceCredentialsExpireSoon())))) {
           await refreshPeerIceServers(peer);
           if (!currentPeer(peer)) return;
         }
@@ -1525,11 +1664,12 @@ export function useWatchRoom() {
         peer.settingRemoteAnswer = description.type === "answer";
         await peer.connection.setRemoteDescription(description);
         if (!currentPeer(peer)) return;
+        if (cloudflareTurn) peer.remoteIceServersExpiresAt = readIceServerExpiry(data);
         peer.settingRemoteAnswer = false;
         await Promise.allSettled(peer.pendingCandidates.splice(0).map((pending) => peer.connection.addIceCandidate(pending)));
         if (description.type === "offer") {
           await peer.connection.setLocalDescription();
-          sendPeerSignal(peer, { description: optimizeVoiceSdp(peer.connection.localDescription) });
+          sendPeerDescription(peer);
         } else {
           peer.iceRestartOffer = false;
         }
@@ -1952,6 +2092,10 @@ export function useWatchRoom() {
     }
     if (message.type === "room-closed") { resetRoom(message.error); return; }
     if (message.type === "ice-servers") { handleIceServers(message); return; }
+    if (message.type === "turn-settings") {
+      if (signalingReady()) applyTurnSettings(message, true);
+      return;
+    }
     if (message.type === "clock-pong") {
       missedClockPongs = 0;
       const receivedAt = Date.now();
@@ -1999,7 +2143,7 @@ export function useWatchRoom() {
       clearScheduledCommands();
       pendingCommands.clear();
       joining.value = false;
-      iceServers = message.iceServers?.length ? message.iceServers : BUILD_TIME_ICE_SERVERS;
+      applyTurnSettings(message, resumed);
       clientId.value = message.clientId;
       hostId.value = message.hostId;
       roomId.value = message.roomId;
@@ -2333,6 +2477,7 @@ export function useWatchRoom() {
     memberList,
     messages,
     microphoneGain,
+    getVoiceNetwork,
     networkLabel,
     voiceRouteDiagnostics,
     networkTone,

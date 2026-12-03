@@ -53,6 +53,6 @@ onBeforeUnmount(() => controller.abort());
       </div>
       <button v-if="nextToken" class="secondary-button" type="button" :disabled="busy" @click="load(nextToken)">加载更多</button>
     </template>
-    <div v-else class="empty-state"><CloudUpload :size="36" /><h3>尚未配置 OSS</h3><p>在服务器 .env 中填写以下配置并重启后端，即可选择桶内视频。</p><div class="config-keys"><code>OSS_REGION</code><code>OSS_BUCKET</code><code>OSS_ACCESS_KEY_ID</code><code>OSS_ACCESS_KEY_SECRET</code><code>OSS_PUBLIC_URL</code></div></div>
+    <div v-else class="empty-state"><CloudUpload :size="36" /><h3>尚未启用 OSS</h3><p>在「应用设置 → 阿里云 OSS 设置」中配置并启用后，即可选择桶内视频。</p></div>
   </dialog>
 </template>

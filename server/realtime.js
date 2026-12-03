@@ -8,10 +8,11 @@ function episodeLabel(item) {
   return item?.label || item?.episodeLabel || (item?.title?.includes(" · ") ? item.title.split(" · ").pop() : "正片");
 }
 
-export function attachRealtimeServer(server, config, logger, createIceServers, catalog, accounts, discovery) {
+export function attachRealtimeServer(server, config, logger, turnSettings, catalog, accounts, discovery) {
   const rooms = new Map();
   const selections = new Map();
   const roomWrites = new Map();
+  const cloudflareStun = [{ urls: ["stun:stun.cloudflare.com:3478", "stun:stun.cloudflare.com:443"] }];
   let closing = false;
   const allowedOrigins = new Set(config.allowedOrigins);
   const wss = new WebSocketServer({
@@ -163,6 +164,28 @@ export function attachRealtimeServer(server, config, logger, createIceServers, c
     };
   }
 
+  function initialIceConfiguration(session, settings) {
+    if (session.turnSettings !== settings) {
+      session.turnSettings = settings;
+      session.turnLease = null;
+    }
+    const ice = settings.turnProvider === "cloudflare"
+      ? { iceServers: cloudflareStun, iceServersExpiresAt: 0 }
+      : { iceServers: settings.createIceServers(session.id) };
+    return { turnProvider: settings.turnProvider, turnRevision: settings.revision, ...ice };
+  }
+
+  function updateRoomVoiceSettings(room) {
+    const participants = [...room.clients.values()].filter((client) => client.voiceEnabled);
+    if (participants.length < 2) room.voiceTurn = null;
+    if (!participants.length) return;
+    const settings = room.voiceTurn || turnSettings.current();
+    if (participants.length >= 2) room.voiceTurn = settings;
+    for (const client of participants) {
+      if (client.turnSettings !== settings) send(client.socket, { type: "turn-settings", ...initialIceConfiguration(client, settings) });
+    }
+  }
+
   function sendJoined(room, session, resumed = false) {
     send(session.socket, {
       type: "joined",
@@ -177,8 +200,25 @@ export function attachRealtimeServer(server, config, logger, createIceServers, c
       playlist: room.playlist,
       playlistTitle: room.playlistTitle,
       mediaPoster: room.state.mediaPoster || "",
-      iceServers: createIceServers(session.id),
+      ...initialIceConfiguration(session, room.voiceTurn || turnSettings.current()),
     });
+  }
+
+  function voiceIceConfiguration(session, settings) {
+    if (settings.turnProvider !== "cloudflare") return { iceServers: settings.createIceServers(session.id) };
+    if (!settings.turnConfigured) return { error: "Cloudflare TURN 凭证尚未配置" };
+    const now = Date.now();
+    if (session.turnLease && now < session.turnLease.refreshAt) return session.turnLease.result;
+    const iceServersExpiresAt = now + settings.turnCredentialTtlSeconds * 1000;
+    const lease = { refreshAt: iceServersExpiresAt - 60000 };
+    session.turnLease = lease;
+    lease.result = settings.createIceServers(session.id).then((iceServers) => ({ iceServers, iceServersExpiresAt })).catch((error) => {
+      // Share a short backoff across all peers of this member while the provider is unavailable.
+      lease.refreshAt = Date.now() + 5000;
+      logger.warn("Cloudflare TURN credential request failed", { error: error.message });
+      return { error: "语音中继凭证暂时不可用" };
+    });
+    return lease.result;
   }
 
   function sanitizeMemberStatus(message) {
@@ -286,6 +326,8 @@ export function attachRealtimeServer(server, config, logger, createIceServers, c
     clearTimeout(session.disconnectTimer);
     session.disconnectTimer = null;
     session.pendingSignals.length = 0;
+    session.turnLease = null;
+    session.turnSettings = null;
     session.resumeToken = null;
     session.id = null;
     session.roomId = null;
@@ -312,6 +354,7 @@ export function attachRealtimeServer(server, config, logger, createIceServers, c
     const wasHost = room.hostId === session.id;
     room.clients.delete(session.id);
     broadcast(room, { type: "peer-left", peerId: session.id });
+    if (session.voiceEnabled) updateRoomVoiceSettings(room);
     if (session.voiceEnabled) appendVoiceEvent(room, session, false);
     if (wasHost) promoteNextHost(room);
 
@@ -515,18 +558,27 @@ export function attachRealtimeServer(server, config, logger, createIceServers, c
         return;
       }
 
+      if (message.type === "ice-servers") {
+        const { requestId } = message;
+        if (typeof requestId !== "string" || !requestId || requestId.length > 64) return;
+        const settings = session.turnSettings;
+        if (!session.id || !session.user || !settings || (settings.turnProvider === "cloudflare" && !session.voiceEnabled)) {
+          send(socket, { type: "ice-servers", requestId, error: "加入房间语音后可获取中继凭证" });
+          return;
+        }
+        const { id, voiceId } = session;
+        const configuration = await voiceIceConfiguration(session, settings);
+        if (!closing && session.id === id && socket === session.socket && session.turnSettings === settings && session.voiceId === voiceId) {
+          send(socket, { type: "ice-servers", requestId, ...configuration });
+        }
+        return;
+      }
+
       const room = rooms.get(session.roomId);
       if (!room || !session.id) return;
 
       if (message.type === "leave") {
         leaveRoom(session);
-        return;
-      }
-
-      if (message.type === "ice-servers") {
-        if (typeof message.requestId === "string" && message.requestId.length <= 64) {
-          send(socket, { type: "ice-servers", requestId: message.requestId, iceServers: createIceServers(session.id) });
-        }
         return;
       }
 
@@ -667,6 +719,7 @@ export function attachRealtimeServer(server, config, logger, createIceServers, c
         if (session.voiceEnabled && !wasEnabled) session.voiceId = randomUUID();
         if (!session.voiceEnabled) session.voiceId = null;
         session.voiceMuted = session.voiceEnabled && Boolean(message.muted);
+        if (!wasEnabled && session.voiceEnabled) updateRoomVoiceSettings(room);
         broadcast(room, {
           type: "voice-state",
           peerId: session.id,
@@ -674,6 +727,7 @@ export function attachRealtimeServer(server, config, logger, createIceServers, c
           voiceId: session.voiceId,
           muted: session.voiceMuted,
         });
+        if (wasEnabled && !session.voiceEnabled) updateRoomVoiceSettings(room);
         if (wasEnabled !== session.voiceEnabled) appendVoiceEvent(room, session, session.voiceEnabled);
       }
     });

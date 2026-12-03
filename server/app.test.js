@@ -15,13 +15,21 @@ loadEnvironment();
 const silentLogger = { info() {}, warn() {}, error() {} };
 function createTestApplication(config, logger, context) {
   const schema = `test_${randomUUID().replaceAll("-", "")}`;
-  const app = createApplication({ ...config, databaseUrl: process.env.DATABASE_URL, databaseSchema: schema }, logger);
+  const testConfig = { ...config, databaseUrl: process.env.DATABASE_URL, databaseSchema: schema };
+  let app = createApplication(testConfig, logger);
   context.after(async () => {
     await app.close();
     const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
     try { await pool.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`); } finally { await pool.end(); }
   });
-  return app;
+  return {
+    ...app,
+    async restart() {
+      await app.close();
+      app = createApplication(testConfig, logger);
+      return app.listen();
+    },
+  };
 }
 async function guestCookie(baseUrl) {
   const response = await fetch(`${baseUrl}/api/auth/register`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username: `test_${randomUUID().slice(0,8)}`, password: "Test-password-2026" }) });
@@ -153,10 +161,119 @@ test("OSS completion publishes only verified nonempty objects", async (context) 
   assert.equal((await complete()).status, 400);
   assert.deepEqual((await (await fetch(`${baseUrl}/api/resources`)).json()).resources, []);
   uploadedSize = 123;
-  assert.equal((await complete()).status, 201);
+  const completed = await complete();
+  assert.equal(completed.status, 201);
+  assert.equal((await completed.json()).resource.source, "OSS");
   const resources = (await (await fetch(`${baseUrl}/api/resources`)).json()).resources;
   assert.equal(resources[0].url, signed.url);
-  assert.equal(resources[0].source, "OSS");
+  assert.equal(resources[0].source, "精选资源");
+});
+
+test("admin OSS settings override boot defaults without exposing credentials and survive restart", async (context) => {
+  const dataDir = mkdtempSync(join(tmpdir(), "watch-oss-settings-"));
+  context.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const adminToken = randomUUID();
+  const bootId = `LTAI${randomUUID().replaceAll("-", "")}`;
+  const bootSecret = randomUUID();
+  const savedId = `LTAI${randomUUID().replaceAll("-", "")}`;
+  const savedSecret = randomUUID();
+  const config = { ...loadConfig({
+    SERVE_STATIC: "false", ADMIN_TOKEN: adminToken, DATA_DIR: dataDir,
+    OSS_REGION: "oss-cn-hangzhou", OSS_BUCKET: "boot-bucket", OSS_PUBLIC_URL: "https://boot.example.com",
+    OSS_ACCESS_KEY_ID: bootId, OSS_ACCESS_KEY_SECRET: bootSecret,
+  }), port: 0, host: "127.0.0.1" };
+  const app = createTestApplication(config, silentLogger, context);
+  let address = await app.listen();
+  const settingsPath = "/api/admin/oss-settings";
+  const credentials = [bootId, bootSecret, savedId, savedSecret];
+  const request = async (path, { method = "GET", body, admin = true, cookie } = {}) => {
+    const response = await fetch(`http://127.0.0.1:${address.port}${path}`, {
+      method,
+      headers: {
+        ...(admin ? { Authorization: `Bearer ${adminToken}` } : {}),
+        ...(cookie ? { Cookie: cookie } : {}),
+        ...(body ? { "Content-Type": "application/json" } : {}),
+      },
+      body: body && JSON.stringify(body),
+    });
+    return { status: response.status, data: await response.json() };
+  };
+  const save = (body) => request(settingsPath, { method: "PUT", body });
+  const sign = () => request("/api/admin/uploads", { method: "POST", body: { fileName: "video.mp4", size: 120 } });
+
+  const cookie = await guestCookie(`http://127.0.0.1:${address.port}`);
+  assert.equal((await request(settingsPath, { admin: false, cookie })).status, 401);
+  assert.equal((await request(settingsPath, { admin: false, method: "PUT", body: { enabled: false } })).status, 401);
+  const initial = await request(settingsPath);
+  assert.equal(initial.status, 200);
+  assert.deepEqual(initial.data.settings, {
+    provider: "aliyun", enabled: true, region: "oss-cn-hangzhou", bucket: "boot-bucket",
+    publicUrl: "https://boot.example.com", hasAccessKeyId: true, hasAccessKeySecret: true,
+  });
+
+  assert.equal((await save({ enabled: false })).status, 200);
+  assert.equal((await request("/api/admin/sources")).data.ossEnabled, false);
+  assert.equal((await sign()).status, 503);
+
+  const saved = await save({
+    provider: "aliyun", enabled: true, region: "oss-cn-shanghai", bucket: "configured-bucket",
+    publicUrl: "https://configured.example.com", accessKeyId: savedId, accessKeySecret: savedSecret,
+  });
+  assert.equal(saved.status, 200);
+  assert.deepEqual(saved.data.settings, {
+    provider: "aliyun", enabled: true, region: "oss-cn-shanghai", bucket: "configured-bucket",
+    publicUrl: "https://configured.example.com", hasAccessKeyId: true, hasAccessKeySecret: true,
+  });
+  assert.deepEqual((await save({ accessKeyId: "", accessKeySecret: "" })).data.settings, saved.data.settings);
+  assert.equal((await save({ provider: "s3", bucket: "invalid-replacement" })).status, 400);
+  assert.equal((await save({ bucket: "invalid_replacement" })).status, 400);
+  assert.equal((await save({ publicUrl: "http://configured.example.com", bucket: "invalid-replacement" })).status, 400);
+  assert.deepEqual((await request(settingsPath)).data.settings, saved.data.settings);
+
+  const sources = await request("/api/admin/sources");
+  assert.equal(sources.data.ossEnabled, true);
+  assert.equal(sources.data.oss.bucket, "configured-bucket");
+  assert.equal(sources.data.oss.publicUrl, "https://configured.example.com");
+  const publicSettings = await request("/api/settings", { admin: false });
+  assert.equal(publicSettings.status, 200);
+  assert.equal((await request("/api/oss-settings", { admin: false })).status, 404);
+  const exposed = JSON.stringify([initial.data, saved.data, sources.data, publicSettings.data]);
+  for (const credential of credentials) assert.ok(!exposed.includes(credential));
+  for (const field of ["accessKeyId", "accessKeySecret"]) assert.ok(!Object.hasOwn(saved.data.settings, field));
+
+  const checkSignature = async () => {
+    const signed = await sign();
+    assert.equal(signed.status, 200);
+    assert.equal(signed.data.url, `https://configured.example.com/${signed.data.key}`);
+    const uploadUrl = new URL(signed.data.uploadUrl);
+    assert.equal(uploadUrl.hostname, "configured-bucket.oss-cn-shanghai.aliyuncs.com");
+    assert.match(uploadUrl.searchParams.get("x-oss-credential"), new RegExp(`^${savedId}/`));
+    assert.ok(!JSON.stringify(signed.data).includes(savedSecret));
+    return signed.data;
+  };
+  await checkSignature();
+  address = await app.restart();
+  assert.deepEqual((await request(settingsPath)).data.settings, saved.data.settings);
+  const signed = await checkSignature();
+  assert.ok(signed.storageId);
+  context.mock.method(OSS.prototype, "getObjectMeta", async function () {
+    assert.equal(this.options.bucket, "configured-bucket");
+    assert.equal(this.options.accessKeySecret, savedSecret);
+    return { res: { headers: { "content-length": "120" } } };
+  });
+  assert.equal((await save({ bucket: "new-bucket", publicUrl: "https://new.example.com" })).status, 200);
+  const issuedAfterSwitch = await sign();
+  assert.equal(issuedAfterSwitch.status, 200);
+  assert.equal(new URL(issuedAfterSwitch.data.uploadUrl).hostname, "new-bucket.oss-cn-shanghai.aliyuncs.com");
+  assert.equal(issuedAfterSwitch.data.url, `https://new.example.com/${issuedAfterSwitch.data.key}`);
+  const complete = () => request("/api/admin/uploads/complete", {
+    method: "POST", body: { key: signed.key, publish: false, storageId: signed.storageId },
+  });
+  const completed = await complete();
+  assert.equal(completed.status, 200);
+  assert.equal(completed.data.url, signed.url);
+  address = await app.restart();
+  assert.equal((await complete()).status, 409);
 });
 
 test("MacCMS search and detail can be imported and opened in a guest room", async (context) => {

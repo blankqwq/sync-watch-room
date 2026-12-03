@@ -65,8 +65,7 @@ onMounted(() => load());
 <template>
   <section v-if="!config.enabled" class="admin-card empty-state">
     <CloudUpload :size="42" /><h2>连接阿里云 OSS</h2><p>配置后即可上传视频、浏览桶内文件、复制播放地址或发布到资源库。</p>
-    <div class="config-keys"><code>OSS_REGION</code><code>OSS_BUCKET</code><code>OSS_ACCESS_KEY_ID</code><code>OSS_ACCESS_KEY_SECRET</code><code>OSS_PUBLIC_URL</code></div>
-    <small>在服务器 .env 中填写这些配置，并重启后端。</small>
+    <small>在「应用设置 → 阿里云 OSS 设置」中配置并启用。</small>
   </section>
   <template v-else>
     <div class="storage-status"><CloudUpload :size="24" /><div><strong>{{ config.bucket }}</strong><span>{{ config.region }} · 阿里云 OSS</span></div><span class="status-pill">已配置</span></div>

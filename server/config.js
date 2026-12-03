@@ -62,6 +62,10 @@ function readSources(value) {
 }
 
 export function loadConfig(env = process.env) {
+  const turnProvider = env.TURN_PROVIDER || "coturn";
+  if (!["coturn", "cloudflare"].includes(turnProvider)) throw new Error("TURN_PROVIDER must be coturn or cloudflare");
+  const cloudflareTurnKeyId = String(env.CLOUDFLARE_TURN_KEY_ID || "").trim();
+  const cloudflareTurnApiToken = String(env.CLOUDFLARE_TURN_API_TOKEN || "").trim();
   return {
     nodeEnv: env.NODE_ENV || "development",
     host: env.HOST || "0.0.0.0",
@@ -87,9 +91,12 @@ export function loadConfig(env = process.env) {
       accessKeySecret: String(env.OSS_ACCESS_KEY_SECRET || ""),
       publicUrl: String(env.OSS_PUBLIC_URL || "").replace(/\/$/, ""),
     },
+    turnProvider,
     stunUrls: readList(env, "STUN_URLS", "stun:stun.l.google.com:19302"),
     turnUrls: readList(env, "TURN_URLS"),
     turnSharedSecret: String(env.TURN_SHARED_SECRET || ""),
     turnCredentialTtlSeconds: readInteger(env, "TURN_CREDENTIAL_TTL_SECONDS", 3600, { min: 300, max: 86400 }),
+    cloudflareTurnKeyId,
+    cloudflareTurnApiToken,
   };
 }

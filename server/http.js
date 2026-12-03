@@ -1,5 +1,5 @@
 import { createReadStream, existsSync, statSync } from "node:fs";
-import { timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { extname, join, resolve, sep } from "node:path";
 import { sourcePresets } from "./sources.js";
 import { episodeKey } from "./discovery.js";
@@ -114,7 +114,12 @@ function serveFile(request, response, filePath) {
   else createReadStream(filePath).pipe(response);
 }
 
-export function createHttpHandler(config, getServiceStatus, { catalog, accounts, discovery, settings, realtime, oss, sources, fetchMacCms }) {
+export function createHttpHandler(config, getServiceStatus, { catalog, accounts, discovery, settings, turnSettings, ossSettings, realtime, sources, fetchMacCms }) {
+  const pendingUploads = new Map();
+  function storageId(settings) {
+    const { region, bucket, publicUrl } = settings;
+    return createHash("sha256").update(JSON.stringify({ region, bucket, publicUrl })).digest("hex");
+  }
   function historySeries(media) {
     const collection = catalog.group(media.libraryGroupId);
     const item = collection?.items.find((item) => item.id === media.collectionResourceId || (media.episodeIdentity && catalog.identity(item) === media.episodeIdentity));
@@ -145,6 +150,16 @@ export function createHttpHandler(config, getServiceStatus, { catalog, accounts,
       }
       if (url.pathname === "/api/admin/settings" && request.method === "PUT") {
         return sendJson(response, 200, { settings: await settings.update(await readJson(request, 1024 * 1024)) });
+      }
+      if (url.pathname === "/api/admin/turn-settings") {
+        if (request.method === "GET") return sendJson(response, 200, { settings: turnSettings.read() });
+        if (request.method === "PUT") return sendJson(response, 200, { settings: await turnSettings.update(await readJson(request, 16384)) });
+        return sendJson(response, 405, { error: "Method not allowed" });
+      }
+      if (url.pathname === "/api/admin/oss-settings") {
+        if (request.method === "GET") return sendJson(response, 200, { settings: ossSettings.read() });
+        if (request.method === "PUT") return sendJson(response, 200, { settings: await ossSettings.update(await readJson(request, 16384)) });
+        return sendJson(response, 405, { error: "Method not allowed" });
       }
       if (url.pathname === "/api/account" && request.method === "GET") {
         return sendJson(response, 200, { user: await accounts.getUser(request) });
@@ -254,6 +269,7 @@ export function createHttpHandler(config, getServiceStatus, { catalog, accounts,
           return sendJson(response, 200, { presets: sourcePresets });
         }
         if (url.pathname === "/api/admin/oss/files") {
+          const { client: oss } = ossSettings.current();
           if (!oss) return sendJson(response, 503, { error: "OSS is not configured" });
           if (request.method === "GET") {
             return sendJson(response, 200, await oss.listFiles({ prefix: url.searchParams.get("prefix") ?? "videos/", continuationToken: url.searchParams.get("token") || "" }));
@@ -290,7 +306,8 @@ export function createHttpHandler(config, getServiceStatus, { catalog, accounts,
           return sendJson(response, (await catalog.remove(resourceMatch[1])) ? 200 : 404, { deleted: true });
         }
         if (url.pathname === "/api/admin/sources" && request.method === "GET") {
-          return sendJson(response, 200, { sources: sources.list(true), ossEnabled: Boolean(oss), oss: { enabled: Boolean(oss), bucket: config.oss.bucket, region: config.oss.region, publicUrl: config.oss.publicUrl } });
+          const oss = ossSettings.current().public;
+          return sendJson(response, 200, { sources: sources.list(true), ossEnabled: oss.enabled, oss });
         }
         if (url.pathname === "/api/admin/sources" && request.method === "POST") {
           return sendJson(response, 201, { source: await sources.upsert(await readJson(request)) });
@@ -304,13 +321,27 @@ export function createHttpHandler(config, getServiceStatus, { catalog, accounts,
           return sendJson(response, (await sources.remove(sourceMatch[1])) ? 200 : 404, { deleted: true });
         }
         if (url.pathname === "/api/admin/uploads" && request.method === "POST") {
-          if (!oss) return sendJson(response, 503, { error: "OSS is not configured" });
           const { fileName, size } = await readJson(request);
-          return sendJson(response, 200, await oss.signUpload(fileName, size));
+          const current = ossSettings.current();
+          if (!current.client) return sendJson(response, 503, { error: "OSS is not configured" });
+          const signed = await current.client.signUpload(fileName, size);
+          const now = Date.now();
+          for (const [key, upload] of pendingUploads) if (upload.expiresAt <= now) pendingUploads.delete(key);
+          if (pendingUploads.size >= 500) pendingUploads.delete(pendingUploads.keys().next().value);
+          const id = storageId(current.public);
+          pendingUploads.set(signed.key, { current, id, expiresAt: now + 3600000 });
+          return sendJson(response, 200, { ...signed, storageId: id });
         }
         if (url.pathname === "/api/admin/uploads/complete" && request.method === "POST") {
+          const { key, title, publish, storageId: expectedStorage } = await readJson(request);
+          const pending = pendingUploads.get(key);
+          const upload = pending && pending.expiresAt > Date.now() ? pending : null;
+          const current = upload?.current || ossSettings.current();
+          if (expectedStorage && expectedStorage !== (upload?.id || storageId(current.public))) {
+            return sendJson(response, 409, { error: "OSS 存储配置已更改，请从原存储桶选择已上传的文件" });
+          }
+          const oss = current.client;
           if (!oss) return sendJson(response, 503, { error: "OSS is not configured" });
-          const { key, title, publish } = await readJson(request);
           const mediaUrl = await oss.verifyUpload(key);
           if (publish === false) return sendJson(response, 200, { url: mediaUrl });
           const resource = await catalog.upsert({ title, url: mediaUrl, source: "OSS" });

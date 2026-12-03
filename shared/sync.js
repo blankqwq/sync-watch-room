@@ -1,6 +1,6 @@
 export const SYNC_TICK_MS = 100;
 export const SYNC_IDLE_TICK_MS = 300;
-export const SYNC_PROTOCOL = 4;
+export const SYNC_PROTOCOL = 6;
 export const SYNC_LEASE_MS = 1000;
 export const SYNC_ISSUE_GRACE_MS = 600;
 export const MEMBER_STATUS_UPDATE_MS = 300;

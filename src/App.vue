@@ -88,6 +88,7 @@ const {
   messages,
   microphoneGain,
   networkLabel,
+  getVoiceNetwork,
   voiceRouteDiagnostics,
   networkTone,
   notifyTyping,
@@ -749,7 +750,7 @@ watch(
                     <span class="network-metric" :class="networkTone(member)">
                       <Mic :size="11" />{{ networkLabel(member) }}
                     </span>
-                    <span v-if="member.network?.packetLoss >= 1" class="loss-metric">丢包 {{ Math.round(member.network.packetLoss) }}%</span>
+                    <span v-if="getVoiceNetwork(member)?.packetLoss >= 1" class="loss-metric">丢包 {{ Math.round(getVoiceNetwork(member).packetLoss) }}%</span>
                   </template>
                 </div>
                 <div v-if="voiceJoined && member.voiceEnabled && member.id !== clientId" class="peer-volume-row">
@@ -804,7 +805,6 @@ watch(
     <form method="dialog" @submit.prevent="closeMicrophoneDialog">
       <div class="dialog-heading">
         <div>
-          <span class="eyebrow">P2P 语音处理 · Opus FEC/DTX</span>
           <h2><Mic :size="20" />麦克风设置</h2>
         </div>
         <button class="icon-button" type="button" title="关闭" aria-label="关闭麦克风设置" @click="closeMicrophoneDialog"><X :size="18" /></button>

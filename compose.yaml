@@ -45,8 +45,11 @@ services:
       OSS_PUBLIC_URL: ${OSS_PUBLIC_URL:-}
       STUN_URLS: ${STUN_URLS:-stun:localhost:3478}
       TURN_URLS: ${TURN_URLS:-turn:localhost:3478?transport=udp,turn:localhost:3478?transport=tcp}
-      TURN_SHARED_SECRET: ${TURN_SHARED_SECRET:?Set TURN_SHARED_SECRET in .env}
+      TURN_PROVIDER: ${TURN_PROVIDER:-coturn}
+      TURN_SHARED_SECRET: ${TURN_SHARED_SECRET:-}
       TURN_CREDENTIAL_TTL_SECONDS: ${TURN_CREDENTIAL_TTL_SECONDS:-3600}
+      CLOUDFLARE_TURN_KEY_ID: ${CLOUDFLARE_TURN_KEY_ID:-}
+      CLOUDFLARE_TURN_API_TOKEN: ${CLOUDFLARE_TURN_API_TOKEN:-}
     volumes:
       - catalog-data:/app/data
     depends_on:
@@ -60,7 +63,7 @@ services:
       context: .
       dockerfile: docker/turn.Dockerfile
     environment:
-      TURN_SHARED_SECRET: ${TURN_SHARED_SECRET:?Set TURN_SHARED_SECRET in .env}
+      TURN_SHARED_SECRET: ${TURN_SHARED_SECRET:-}
       TURN_REALM: ${TURN_REALM:-sync-watch-room.local}
       TURN_MIN_PORT: ${TURN_MIN_PORT:-49160}
       TURN_MAX_PORT: ${TURN_MAX_PORT:-49200}
@@ -87,8 +90,6 @@ services:
     depends_on:
       backend:
         condition: service_healthy
-      turn:
-        condition: service_started
     ports:
       - "${APP_BIND:-0.0.0.0}:${APP_PORT:-8088}:8080"
     restart: unless-stopped

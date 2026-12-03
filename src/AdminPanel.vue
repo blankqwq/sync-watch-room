@@ -4,7 +4,9 @@ import ResourceBrowser from "./ResourceBrowser.vue";
 import OssManager from "./OssManager.vue";
 import OssFilePicker from "./OssFilePicker.vue";
 import OssUploadDialog from "./OssUploadDialog.vue";
+import OssSettings from "./OssSettings.vue";
 import SiteSettings from "./SiteSettings.vue";
+import TurnSettings from "./TurnSettings.vue";
 import { CloudUpload, Film, LayoutDashboard, Radio, RefreshCw, Settings } from "lucide-vue-next";
 import { requestJson } from "./api.js";
 
@@ -61,13 +63,14 @@ async function run(action) {
 }
 
 async function refresh() {
+  const previousOssConfig = ossConfig.value;
   const [roomData, resourceData, sourceData, presetData, settingsData] = await Promise.all([
     request("/api/admin/rooms"), request("/api/admin/resources"), request("/api/admin/sources"), request("/api/admin/source-presets"), request("/api/admin/settings"),
   ]);
   rooms.value = roomData.rooms;
   resources.value = resourceData.resources;
   sources.value = sourceData.sources;
-  ossConfig.value = sourceData.oss;
+  if (ossConfig.value === previousOssConfig) ossConfig.value = sourceData.oss;
   presets.value = presetData.presets;
   siteSettings.value = settingsData.settings;
 }
@@ -258,7 +261,11 @@ onBeforeUnmount(() => clearInterval(roomTimer));
         <section class="admin-card"><ResourceBrowser :sources="enabledSources" :published-urls="publishedUrls" admin :admin-token="token" :disabled="busy" @select="importResource" @import-series="importSeries" /></section>
       </template>
       <OssManager v-if="activeSection === 'oss'" :config="ossConfig" :token="token" :resources="resources" @changed="run(refresh)" />
-      <SiteSettings v-if="activeSection === 'settings'" :settings="siteSettings" :token="token" @changed="updateSettings" />
+      <div v-if="activeSection === 'settings'" class="admin-section-grid">
+        <SiteSettings :settings="siteSettings" :token="token" @changed="updateSettings" />
+        <TurnSettings :token="token" />
+        <OssSettings :token="token" @changed="ossConfig = $event" />
+      </div>
       <OssFilePicker v-if="ossPickerOpen" :config="ossConfig" :token="token" @select="selectOssFile" @close="ossPickerOpen = false" />
       <OssUploadDialog v-if="ossUploadOpen" :config="ossConfig" :token="token" @uploaded="uploadedOssFile" @close="ossUploadOpen = false" />
     </template>

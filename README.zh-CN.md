@@ -105,7 +105,7 @@ npm run dev
 
 Node.js 后端启动时会读取项目根目录的 `.env`，已由进程环境提供的值优先生效。`DATABASE_URL` 是 PostgreSQL 连接地址。首次启动会读取 `DATA_DIR`（默认项目 `data/`）中的旧 JSON 作为迁移种子；已有数据库记录时以 PostgreSQL 为准，后续数据都写入数据库。
 
-OSS 直传需在 `.env` 中填写 `OSS_REGION`、`OSS_BUCKET`、`OSS_ACCESS_KEY_ID`、`OSS_ACCESS_KEY_SECRET` 和公开访问的 `OSS_PUBLIC_URL`。浏览器使用服务端签发的短期 PUT 地址上传 MP4/WebM，密钥不会发送到浏览器。OSS Bucket 必须允许站点来源的 PUT CORS，公开视频需要可通过 `OSS_PUBLIC_URL` 读取。支持单文件 1 GiB 以内；较大文件请先用独立上传工具传至 OSS，再在后台添加其播放地址。
+在“管理后台 → 应用设置 → 阿里云 OSS 设置”启用 OSS 后，可直接上传 MP4/WebM。浏览器使用服务端签发的短期 PUT 地址，AccessKey Secret 由服务端保管。OSS Bucket 必须允许站点来源的 PUT CORS，公开视频需要可通过配置的 HTTPS 地址读取。支持单文件 1 GiB 以内。较大文件可先传至 OSS，再在后台添加播放地址。 [部署与备份说明](./docs/deployment.zh-CN.md#阿里云-oss)
 
 在“管理后台 → 资源库”添加或编辑资源时，点击视频地址旁的“从 OSS 选择”，按文件前缀筛选（留空查看全部），支持分页浏览 MP4、WebM 和 M3U8。选中文件会自动填入公开播放地址，名称为空时使用文件名；点击“保存资源”后发布。
 
@@ -170,7 +170,7 @@ OSS 直传需在 `.env` 中填写 `OSS_REGION`、`OSS_BUCKET`、`OSS_ACCESS_KEY_
 - `0%`（静音）到 `250%`（放大）的麦克风音量
 - 麦克风静音和成员语音状态
 
-P2P 直连时语音不会经过房间服务器。直连失败时，后端会为内置 coturn 服务签发短期凭证，WebRTC 自动尝试 TURN 中继；成员网络状态会显示当前使用 `P2P` 还是 `TURN`。TURN 会消耗服务器带宽，需要按并发量规划容量。
+双方加入语音后浏览器会尝试直连和中继路径，成员面板显示实际使用的 `P2P` 或 `TURN`。在管理后台的 TURN 设置中可切换自建 coturn 和 Cloudflare TURN，保存后用于新建语音连接。 [部署指南](./docs/deployment.zh-CN.md#使用-cloudflare-turn)
 
 排查语音选路时，打开浏览器开发者工具的 Console，筛选 `语音 ICE` 后加入语音。每条成员连接都有一个本地编号。`route` 显示当前路径，`localTypes` 和 `remoteTypes` 列出浏览器报告的候选类型。`directChecks.status` 为 `failed` 表示观察到直连检查失败，`succeeded-not-selected` 表示曾通过直连检查、最终选用了其他路径，`no-evidence` 表示这次采样没有可判读的直连候选对。`selectionSource` 为 `transport` 时表示浏览器明确报告了选中路径，为 `nominated` 时表示依据唯一已成功提名的路径推断。候选收集错误按服务类型和错误码记录。不同浏览器提供的统计细节可能不同。
 

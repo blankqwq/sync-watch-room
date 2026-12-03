@@ -5,8 +5,10 @@ script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 project_root=$(dirname "$script_dir")
 env_file="$project_root/.env"
 watch_domain=""
+turn_provider="${TURN_PROVIDER:-coturn}"
 turn_domain=""
 turn_tls_cert_dir=""
+turn_tls_cert_links=""
 turn_tls_bind="0.0.0.0"
 turn_tls_port="443"
 disable_turn_tls="false"
@@ -22,9 +24,10 @@ Usage: scripts/setup-env.sh [options]
 
 Options:
   --domain DOMAIN          Public watch-room domain, for example watch.example.com
+  --turn-provider PROVIDER Use coturn (default) or cloudflare
   --turn-domain DOMAIN     Public TURN domain, for example turn.example.com
   --turn-tls-cert-dir DIR  Host directory containing fullchain.pem and privkey.pem
-                           (defaults to /etc/letsencrypt/live/<turn-domain> if present)
+                           (auto-detects regular PEM files under /etc/letsencrypt/live/<turn-domain>)
   --turn-tls-bind IP       Host IP to bind TURN/TLS port (default: 0.0.0.0)
   --turn-tls-port PORT     Host TCP port for TURN/TLS (default: 443)
   --no-turn-tls            Disable automatic TURN/TLS detection
@@ -41,6 +44,10 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --domain)
       watch_domain=${2:-}
+      shift 2
+      ;;
+    --turn-provider)
+      turn_provider=${2:-}
       shift 2
       ;;
     --turn-domain)
@@ -95,6 +102,23 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+case "$turn_provider" in
+  coturn|cloudflare) ;;
+  *) echo "TURN_PROVIDER must be coturn or cloudflare" >&2; exit 1 ;;
+esac
+
+cloudflare_turn_key_id=""
+cloudflare_turn_api_token=""
+if [ "$turn_provider" = "cloudflare" ]; then
+  disable_turn_tls="true"
+  turn_secret=""
+  cloudflare_turn_key_id="${CLOUDFLARE_TURN_KEY_ID:-}"
+  cloudflare_turn_api_token="${CLOUDFLARE_TURN_API_TOKEN:-}"
+  case "$cloudflare_turn_key_id$cloudflare_turn_api_token" in
+    *"'"*|*[[:cntrl:]]*) echo "Invalid Cloudflare TURN credential format" >&2; exit 1 ;;
+  esac
+fi
+
 prompt() {
   label=$1
   default_value=$2
@@ -111,7 +135,7 @@ if [ -z "$watch_domain" ]; then
   watch_domain=$(prompt "Watch domain" "watch.example.com")
 fi
 
-if [ -z "$turn_domain" ]; then
+if [ "$turn_provider" = "coturn" ] && [ -z "$turn_domain" ]; then
   case "$watch_domain" in
     *.*.*) base_domain=${watch_domain#*.} ;;
     *) base_domain=$watch_domain ;;
@@ -124,22 +148,28 @@ if [ -z "$turn_domain" ]; then
   fi
 fi
 
-if [ -z "$public_ip" ] && [ -t 0 ]; then
+if [ "$turn_provider" = "coturn" ] && [ -z "$public_ip" ] && [ -t 0 ]; then
   public_ip=$(prompt "Server public IPv4 (empty to auto-detect)" "")
 fi
 
 case "$watch_domain" in
   ""|*[!A-Za-z0-9.-]*|.*|*.) echo "Invalid watch domain: $watch_domain" >&2; exit 1 ;;
 esac
-case "$turn_domain" in
-  ""|*[!A-Za-z0-9.-]*|.*|*.) echo "Invalid TURN domain: $turn_domain" >&2; exit 1 ;;
-esac
+if [ "$turn_provider" = "coturn" ]; then
+  case "$turn_domain" in
+    ""|*[!A-Za-z0-9.-]*|.*|*.) echo "Invalid TURN domain: $turn_domain" >&2; exit 1 ;;
+  esac
+fi
 if [ "$disable_turn_tls" = "true" ]; then
   turn_tls_cert_dir=""
 elif [ -z "$turn_tls_cert_dir" ]; then
   candidate_cert_dir="$letsencrypt_live_dir/$turn_domain"
   if [ -r "$candidate_cert_dir/fullchain.pem" ] && [ -r "$candidate_cert_dir/privkey.pem" ]; then
-    turn_tls_cert_dir="$candidate_cert_dir"
+    if [ -L "$candidate_cert_dir/fullchain.pem" ] || [ -L "$candidate_cert_dir/privkey.pem" ]; then
+      turn_tls_cert_links="$candidate_cert_dir"
+    else
+      turn_tls_cert_dir="$candidate_cert_dir"
+    fi
   fi
 fi
 
@@ -189,7 +219,7 @@ if [ -f "$env_file" ] && [ "$force" != "true" ]; then
   esac
 fi
 
-if [ -z "$turn_secret" ]; then
+if [ "$turn_provider" = "coturn" ] && [ -z "$turn_secret" ]; then
   if command -v openssl >/dev/null 2>&1; then
     turn_secret=$(openssl rand -hex 32)
   elif command -v node >/dev/null 2>&1; then
@@ -200,7 +230,7 @@ if [ -z "$turn_secret" ]; then
   fi
 fi
 
-if [ "${#turn_secret}" -lt 32 ]; then
+if [ "$turn_provider" = "coturn" ] && [ "${#turn_secret}" -lt 32 ]; then
   echo "TURN shared secret must contain at least 32 characters" >&2
   exit 1
 fi
@@ -230,15 +260,14 @@ case "$turn_secret" in
   *[!A-Za-z0-9_-]*) echo "TURN shared secret contains unsupported characters" >&2; exit 1 ;;
 esac
 
-if [ -n "$public_ip" ]; then
-  detect_external_ip="false"
-else
-  detect_external_ip="true"
-fi
-
-turn_urls="turn:$turn_domain:3478?transport=udp,turn:$turn_domain:3478?transport=tcp"
-if [ -n "$turn_tls_cert_dir" ]; then
-  turn_urls="$turn_urls,turns:$turn_domain:$turn_tls_port?transport=tcp"
+detect_external_ip="false"
+stun_urls=""
+turn_urls=""
+if [ "$turn_provider" = "coturn" ]; then
+  if [ -z "$public_ip" ]; then detect_external_ip="true"; fi
+  stun_urls="stun:$turn_domain:3478"
+  turn_urls="turn:$turn_domain:3478?transport=udp,turn:$turn_domain:3478?transport=tcp"
+  if [ -n "$turn_tls_cert_dir" ]; then turn_urls="$turn_urls,turns:$turn_domain:$turn_tls_port?transport=tcp"; fi
 fi
 
 umask 077
@@ -267,7 +296,8 @@ OSS_ACCESS_KEY_ID=
 OSS_ACCESS_KEY_SECRET=
 OSS_PUBLIC_URL=
 
-STUN_URLS=stun:$turn_domain:3478
+TURN_PROVIDER=$turn_provider
+STUN_URLS=$stun_urls
 TURN_URLS=$turn_urls
 TURN_SHARED_SECRET=$turn_secret
 TURN_CREDENTIAL_TTL_SECONDS=3600
@@ -282,6 +312,8 @@ TURN_MAX_BPS=1048576
 TURN_TLS_CERT_DIR='$turn_tls_cert_dir'
 TURN_TLS_BIND=$turn_tls_bind
 TURN_TLS_PORT=$turn_tls_port
+CLOUDFLARE_TURN_KEY_ID='$cloudflare_turn_key_id'
+CLOUDFLARE_TURN_API_TOKEN='$cloudflare_turn_api_token'
 EOF
 
 mv "$temp_file" "$env_file"
@@ -290,12 +322,21 @@ chmod 600 "$env_file"
 
 echo "Created $env_file"
 echo "Watch origin: https://$watch_domain"
-echo "TURN endpoint: $turn_domain:3478"
-if [ -n "$turn_tls_cert_dir" ]; then
-  echo "TURN/TLS endpoint: turns:$turn_domain:$turn_tls_port?transport=tcp (certs: $turn_tls_cert_dir)"
-elif [ "$disable_turn_tls" = "true" ]; then
-  echo "TURN/TLS: disabled (--no-turn-tls)"
+if [ "$turn_provider" = "cloudflare" ]; then
+  echo "TURN provider: Cloudflare"
+  if [ -z "$cloudflare_turn_key_id" ] || [ -z "$cloudflare_turn_api_token" ]; then
+    echo "Configure the Cloudflare TURN key in the admin panel after deployment."
+  fi
 else
-  echo "TURN/TLS: disabled (no certificate found at $letsencrypt_live_dir/$turn_domain)"
+  echo "TURN endpoint: $turn_domain:3478"
+  if [ -n "$turn_tls_cert_dir" ]; then
+    echo "TURN/TLS endpoint: turns:$turn_domain:$turn_tls_port?transport=tcp (certs: $turn_tls_cert_dir)"
+  elif [ "$disable_turn_tls" = "true" ]; then
+    echo "TURN/TLS: disabled (--no-turn-tls)"
+  elif [ -n "$turn_tls_cert_links" ]; then
+    echo "TURN/TLS: skipped symlinked certificates in $turn_tls_cert_links. Use --turn-tls-cert-dir with a directory containing the PEM files." >&2
+  else
+    echo "TURN/TLS: disabled (no certificate found at $letsencrypt_live_dir/$turn_domain)"
+  fi
 fi
 if [ "$env_file" = "$project_root/.env" ]; then echo "Deploy: sh scripts/deploy.sh"; fi

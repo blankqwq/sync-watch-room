@@ -52,6 +52,20 @@ test("uses a succeeded nominated pair as fallback and leaves unavailable candida
   assert.equal(partial.details.directChecks.status, "no-evidence");
 });
 
+test("does not report a failed or missing transport pair as an active path", () => {
+  const failed = { ...pair("failed-direct", "failed", local, true), requestsSent: 3, responsesReceived: 0 };
+  const fallback = pair("relayed", "succeeded", relay, true);
+  for (const selectedCandidatePairId of [failed.id, "missing"]) {
+    const transport = { id: "transport", type: "transport", selectedCandidatePairId };
+    const summary = summarizeVoiceIce(reports(local, remote, relay, failed, fallback, transport));
+    assert.equal(summary.selectedPair, null);
+    assert.equal(summary.path, "checking");
+    assert.equal(summary.details.selectionSource, null);
+    assert.equal(summary.details.directChecks.status, "failed");
+    assert.match(describeVoiceIce(summary.details), /尚未确定.*直连检测失败.*尚无响应/);
+  }
+});
+
 test("distinguishes direct checks from relay checks and incomplete stats", () => {
   for (const [state, status] of [["waiting", "pending"], ["frozen", "pending"], ["in-progress", "in-progress"], ["failed", "failed"], ["succeeded", "succeeded"]]) {
     const summary = summarizeVoiceIce(reports(local, remote, pair("direct", state)));

@@ -1,10 +1,10 @@
 import { createServer } from "node:http";
 import { createHttpHandler } from "./http.js";
 import { createCatalog } from "./catalog.js";
-import { createIceServerProvider } from "./ice.js";
+import { createTurnSettings } from "./turn-settings.js";
 import { createLogger } from "./logger.js";
 import { fetchMacCms } from "./maccms.js";
-import { createOss } from "./oss.js";
+import { createOssSettings } from "./oss-settings.js";
 import { createSources } from "./sources.js";
 import { attachRealtimeServer } from "./realtime.js";
 import { createDatabase } from "./database.js";
@@ -17,16 +17,16 @@ export function createApplication(config, logger = createLogger(config.nodeEnv))
   let closed = false;
   let realtime = null;
   const database = createDatabase(config.databaseUrl, config.databaseSchema);
+  const turnSettings = createTurnSettings(config, database);
   const accounts = createAccounts(database, config.secureCookies);
   const catalog = createCatalog(config.dataDir, database);
   const sources = createSources(config.dataDir, config.macCmsSources, database);
   const settings = createSettings(config.dataDir, database);
-  const oss = createOss(config.oss);
-  const getServiceStatus = () => ({
-    ready,
-    turnConfigured: config.turnUrls.length > 0,
-    ...(realtime?.getStats() || { rooms: 0, clients: 0 }),
-  });
+  const ossSettings = createOssSettings(config, database);
+  const getServiceStatus = () => {
+    const { turnProvider, turnConfigured } = turnSettings.current();
+    return { ready, turnProvider, turnConfigured, ...realtime.getStats() };
+  };
   const roomAdmin = {
     listRooms: () => realtime.listRooms(),
     closeRoom: (id) => realtime.closeRoom(id),
@@ -35,9 +35,8 @@ export function createApplication(config, logger = createLogger(config.nodeEnv))
     mediaInUse: (url) => realtime.mediaInUse(url),
   };
   const discovery = createDiscovery(sources, roomAdmin.preparePlaylist);
-  const server = createServer(createHttpHandler(config, getServiceStatus, { catalog, accounts, discovery, settings, realtime: roomAdmin, oss, sources, fetchMacCms }));
-  const createIceServers = createIceServerProvider(config);
-  realtime = attachRealtimeServer(server, config, logger, createIceServers, catalog, accounts, discovery);
+  const server = createServer(createHttpHandler(config, getServiceStatus, { catalog, accounts, discovery, settings, turnSettings, ossSettings, realtime: roomAdmin, sources, fetchMacCms }));
+  realtime = attachRealtimeServer(server, config, logger, turnSettings, catalog, accounts, discovery);
 
   server.on("clientError", (error, socket) => {
     logger.warn("Invalid HTTP client request", { error: error.message });
@@ -46,6 +45,7 @@ export function createApplication(config, logger = createLogger(config.nodeEnv))
 
   async function listen() {
     await database.initialize();
+    const { turnProvider, turnConfigured } = turnSettings.current();
     await realtime.restoreRooms();
     await new Promise((resolve, reject) => {
       server.once("error", reject);
@@ -60,7 +60,8 @@ export function createApplication(config, logger = createLogger(config.nodeEnv))
       host: config.host,
       port: typeof address === "object" ? address.port : config.port,
       staticFiles: config.serveStatic,
-      turnConfigured: config.turnUrls.length > 0,
+      turnProvider,
+      turnConfigured,
       wsPath: config.wsPath,
     });
     return address;

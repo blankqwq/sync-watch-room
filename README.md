@@ -105,7 +105,7 @@ A recommendation banner above search shows up to five library resources, falling
 
 Native backend startup reads the project-root `.env`; inherited environment variables take precedence. Set `DATABASE_URL` for PostgreSQL. On first startup, legacy JSON files from `DATA_DIR` are imported as seeds; existing database records take precedence. New writes go to PostgreSQL.
 
-To enable Alibaba OSS browser uploads, set `OSS_REGION`, `OSS_BUCKET`, `OSS_ACCESS_KEY_ID`, `OSS_ACCESS_KEY_SECRET`, and the public HTTPS `OSS_PUBLIC_URL` in `.env`. The server signs a short-lived PUT URL; the browser uploads MP4/WebM directly and the server verifies the object before publishing it. Configure bucket CORS for PUT from your site and make the published video readable through `OSS_PUBLIC_URL`. The UI supports files up to 1 GiB.
+Enable Alibaba Cloud OSS in the admin panel to upload MP4/WebM. The server signs short-lived PUT URLs and verifies uploaded objects before publishing them. Configure bucket CORS for PUT from your site and make published videos readable through the configured HTTPS base URL. The UI supports files up to 1 GiB. [Deployment and backup guide](./docs/deployment.md#alibaba-cloud-oss)
 
 In **Admin → Resources**, use **Choose from OSS** beside the video URL when adding or editing a resource. Filter objects by prefix (clear it to browse all), load more pages, and select an MP4, WebM, or M3U8 file. Its public URL is filled automatically; an empty title defaults to the filename. Save the resource to publish it.
 
@@ -158,7 +158,7 @@ Voice uses WebRTC between members who join it. Watching, chat, and typing share 
 - Microphone volume from `0%` (silent) to `250%` (amplified)
 - Microphone mute and per-member voice state
 
-Direct peer connections do not send voice through the room server. When direct connectivity fails, the backend issues short-lived credentials for the included coturn service and WebRTC automatically tries TURN relay. Member network status shows `P2P` or `TURN` for the selected path. TURN traffic consumes server bandwidth and must be capacity-planned.
+Browsers check direct and relayed paths once both members join voice. Member network status shows `P2P` or `TURN` for the selected path. The TURN admin settings support self-hosted coturn and Cloudflare TURN. Saved settings apply to new voice connections. [Deployment guide](./docs/deployment.md#cloudflare-turn)
 
 To investigate routing, open the browser console and filter for `语音 ICE` before joining voice. Each local peer connection logs changes to the route, candidate types, and direct connectivity checks. `directChecks.status` distinguishes failed checks, a successful direct candidate pair that was not selected, and missing evidence. `selectionSource` shows whether the transport identified the selected pair or the browser exposed a single successful nominated pair. The console also reports candidate gathering errors by service type and code.
 

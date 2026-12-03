@@ -20,6 +20,6 @@ export async function uploadOssFile(file, token, { title = file.name, publish = 
     signal?.addEventListener("abort", abort, { once: true });
     request.send(file);
   });
-  const result = await requestJson("/api/admin/uploads/complete", token, { method: "POST", body: JSON.stringify({ key: signed.key, title, publish }), signal });
+  const result = await requestJson("/api/admin/uploads/complete", token, { method: "POST", body: JSON.stringify({ key: signed.key, title, publish, storageId: signed.storageId }), signal });
   return { ...result, key: signed.key, fileName: file.name };
 }

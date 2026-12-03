@@ -786,14 +786,15 @@ input[type="checkbox"], input[type="range"] { min-height: 0; }
 /* Theater room topbar, voice controls, chat bubbles & dark dialogs */
 .topbar.room-topbar {
   height: 60px;
+  gap: 10px;
   padding: 0 22px;
   background: rgba(14, 20, 32, 0.92);
   border-bottom: 1px solid #243047;
   color: #edf2fc;
 }
-.topbar.room-topbar .brand { color: #f2f6ff; }
+.topbar.room-topbar .brand { min-width: 0; color: #f2f6ff; }
 .topbar.room-topbar .brand small { color: #7e8da8; }
-.topbar.room-topbar .room-meta { gap: 10px; color: #9aa9c4; }
+.topbar.room-topbar .room-meta { flex-shrink: 0; gap: 10px; color: #9aa9c4; }
 .room-status-pill {
   display: inline-flex;
   align-items: center;
@@ -806,6 +807,7 @@ input[type="checkbox"], input[type="range"] { min-height: 0; }
   font-size: 11px;
 }
 .topbar.room-topbar .room-code {
+  white-space: nowrap;
   margin-left: 0;
   min-height: 30px;
   padding: 0 11px;
@@ -905,6 +907,7 @@ input[type="checkbox"], input[type="range"] { min-height: 0; }
 
 /* Media bar & Voice Pill */
 .media-bar {
+  flex-shrink: 0;
   flex-direction: row;
   align-items: center;
   justify-content: space-between;
@@ -920,6 +923,7 @@ input[type="checkbox"], input[type="range"] { min-height: 0; }
   flex: 1 1 260px;
   min-width: 0;
 }
+.room-playlist { flex-shrink: 0; }
 .media-bar > .media-actions {
   flex: 0 1 auto;
   justify-content: flex-end;
@@ -1164,6 +1168,7 @@ input[type="checkbox"], input[type="range"] { min-height: 0; }
 }
 .peer-volume-slider {
   flex: 1;
+  min-width: 0;
   height: 16px;
   padding: 0;
   appearance: none;
@@ -1270,13 +1275,19 @@ dialog.dark-dialog .episode-button:hover {
 @media (max-width: 980px) {
   .room-view { height: auto; }
   .media-bar { flex-direction: column; align-items: stretch; }
+  .media-bar > .media-title { flex: none; }
   .media-bar > .media-actions { justify-content: flex-start; }
 }
 @media (max-width: 560px) {
   .topbar.room-topbar { height: 54px; padding: 0 12px; }
+  .topbar.room-topbar .room-meta { gap: 5px; }
+  .room-topbar .brand small { display: none; }
   .room-status-pill { padding: 3px 8px; }
+  .watch-stage { padding: 10px 8px 12px; }
+  .player-controls { padding-inline: 6px; }
   .media-bar { padding: 12px; gap: 10px; }
-  .voice-pill { width: 100%; justify-content: space-between; padding: 8px 10px; }
-  .voice-control { flex-wrap: wrap; justify-content: flex-end; }
+  .voice-pill { max-width: 100%; padding: 6px 8px; }
+  .voice-pill.active, .voice-pill.error { width: 100%; justify-content: space-between; }
+  .voice-control { max-width: 100%; flex-wrap: wrap; }
   .voice-status { order: 0; flex-basis: auto; text-align: left; }
 }

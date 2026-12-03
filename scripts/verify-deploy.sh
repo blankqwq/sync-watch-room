@@ -61,6 +61,10 @@ fail() { printf '[FAIL] %s\n' "$1" >&2; errors=$((errors + 1)); }
 
 read_env() {
   key=$1
+  if value=$(printenv "$key"); then
+    printf '%s\n' "$value"
+    return
+  fi
   awk -v k="$key" '
     /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
     index($0, k "=") == 1 {
@@ -92,24 +96,28 @@ is_valid_ipv4() {
 
 symlink_escapes_dir() {
   target_file=$1
-  base_dir=$2
   [ -L "$target_file" ] || return 1
   link_target=$(readlink "$target_file" 2>/dev/null || true)
   case "$link_target" in
     "" ) return 1 ;;
-    /*)
-      case "$link_target" in
-        "$base_dir"/*) return 1 ;;
-        *) return 0 ;;
-      esac
-      ;;
-    ../*|*/../*|..)
+    /*|../*|*/../*|..)
       return 0
       ;;
     *)
       return 1
       ;;
   esac
+}
+
+has_turns_port() {
+  printf '%s\n' "$turn_urls" | tr ',' '\n' | awk -v port="$turn_tls_port" '
+    { sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, "") }
+    !/^turns:/ { next }
+    { sub(/^turns:/, ""); sub(/\?.*$/, "") }
+    /^([^:]+|\[[^]]+\]):[0-9]+$/ { sub(/^.*:/, ""); if ($0 + 0 == port + 0) found = 1; next }
+    /^([^:]+|\[[^]]+\])$/ { if (port == 5349) found = 1 }
+    END { exit !found }
+  '
 }
 
 if [ ! -r "$env_file" ]; then
@@ -119,6 +127,11 @@ fi
 
 app_bind=$(read_env APP_BIND); app_bind=${app_bind:-127.0.0.1}
 app_port=$(read_env APP_PORT); app_port=${app_port:-8088}
+turn_provider=$(read_env TURN_PROVIDER); turn_provider=${turn_provider:-coturn}
+case "$turn_provider" in
+  coturn|cloudflare) ;;
+  *) fail "TURN_PROVIDER must be coturn or cloudflare"; exit 1 ;;
+esac
 stun_urls=$(read_env STUN_URLS)
 turn_urls=$(read_env TURN_URLS)
 turn_secret=$(read_env TURN_SHARED_SECRET)
@@ -134,6 +147,19 @@ allow_local_ice="${ALLOW_LOCAL_ICE:-false}"
 run_pre_checks() {
   echo "=== Pre-deployment verification ($env_file) ==="
 
+  if [ "$turn_provider" = "cloudflare" ]; then
+    key_id=$(read_env CLOUDFLARE_TURN_KEY_ID)
+    key_secret=$(read_env CLOUDFLARE_TURN_API_TOKEN)
+    if [ -n "$key_id" ] && [ -n "$key_secret" ]; then
+      ok "Cloudflare TURN bootstrap key and secret are configured"
+    elif [ -n "$key_id$key_secret" ]; then
+      warn "Cloudflare TURN bootstrap credentials are incomplete. Saved admin settings can supply the credentials."
+    else
+      ok "Cloudflare TURN credentials can be configured in the admin panel"
+    fi
+    return
+  fi
+
   if [ -z "$turn_secret" ] || [ "$turn_secret" = "replace-with-at-least-32-random-characters" ] || [ "${#turn_secret}" -lt 32 ]; then
     fail "TURN_SHARED_SECRET must be set to a random secret with at least 32 characters"
   else
@@ -141,18 +167,18 @@ run_pre_checks() {
   fi
 
   if [ -z "$stun_urls" ]; then
-    fail "STUN_URLS is empty; browsers will fall back to default STUN which may be unreachable"
+    warn "STUN_URLS is empty. Check the ICE servers in the admin panel."
   else
     case "$stun_urls" in
       *localhost*|*127.0.0.1*)
         if [ "$allow_local_ice" = "true" ]; then
           warn "STUN_URLS points to localhost ($stun_urls)"
         else
-          fail "STUN_URLS points to localhost/127.0.0.1 ($stun_urls); remote browsers cannot reach it"
+          warn "Bootstrap STUN_URLS points to localhost/127.0.0.1. Remote browsers need a public address in the active TURN settings."
         fi
         ;;
       *example.com*)
-        fail "STUN_URLS still contains placeholder domain example.com ($stun_urls)"
+        warn "Bootstrap STUN_URLS contains the placeholder domain example.com. Check the active TURN settings."
         ;;
       *)
         ok "STUN_URLS configured: $stun_urls"
@@ -168,11 +194,11 @@ run_pre_checks() {
         if [ "$allow_local_ice" = "true" ]; then
           warn "TURN_URLS points to localhost ($turn_urls)"
         else
-          fail "TURN_URLS points to localhost/127.0.0.1 ($turn_urls); remote browsers cannot reach it"
+          warn "Bootstrap TURN_URLS points to localhost/127.0.0.1. Remote browsers need a public address in the active TURN settings."
         fi
         ;;
       *example.com*)
-        fail "TURN_URLS still contains placeholder domain example.com ($turn_urls)"
+        warn "Bootstrap TURN_URLS contains the placeholder domain example.com. Check the active TURN settings."
         ;;
       *)
         ok "TURN_URLS configured: $turn_urls"
@@ -234,8 +260,8 @@ run_pre_checks() {
       fi
       if [ -r "$fullchain" ] && [ -r "$privkey" ]; then
         ok "TURN TLS certificate files found in $turn_tls_cert_dir"
-        if symlink_escapes_dir "$fullchain" "$turn_tls_cert_dir" || symlink_escapes_dir "$privkey" "$turn_tls_cert_dir"; then
-          warn "Certificate files in $turn_tls_cert_dir are symlinks pointing outside the mounted directory (e.g. Let's Encrypt ../../archive); copy dereferenced files into a dedicated cert dir so coturn can read them inside Docker"
+        if symlink_escapes_dir "$fullchain" || symlink_escapes_dir "$privkey"; then
+          fail "Certificate symlinks will not resolve inside the TURN mount. Copy the PEM files into a dedicated certificate directory."
         fi
         if command -v openssl >/dev/null 2>&1; then
           if openssl x509 -in "$fullchain" -noout -checkend 0 >/dev/null 2>&1; then
@@ -257,19 +283,14 @@ run_pre_checks() {
     fi
 
     if [ "$has_turns" = "false" ]; then
-      fail "TURN_TLS_CERT_DIR is set, but TURN_URLS does not include a turns: endpoint"
+      warn "TURN/TLS is enabled locally. Check that the active TURN settings advertise its turns: endpoint."
+    elif has_turns_port; then
+      ok "TURN_URLS includes turns: on port $turn_tls_port"
     else
-      case "$turn_urls" in
-        *turns:*:"$turn_tls_port"*)
-          ok "TURN_URLS includes turns: on port $turn_tls_port"
-          ;;
-        *)
-          warn "TURN_URLS contains turns:, but port does not appear to match TURN_TLS_PORT=$turn_tls_port"
-          ;;
-      esac
+      warn "TURN_URLS does not advertise turns: on TURN_TLS_PORT=$turn_tls_port; check the public port mapping"
     fi
   elif [ "$has_turns" = "true" ]; then
-    fail "TURN_URLS includes turns:, but TURN_TLS_CERT_DIR is empty"
+    warn "Bootstrap TURN_URLS includes turns:, but local TURN/TLS is disabled. Check the active TURN endpoint."
   else
     warn "TURN/TLS is not enabled; set TURN_TLS_CERT_DIR and add turns:<domain>:443?transport=tcp to improve connectivity on restricted networks"
   fi
@@ -298,14 +319,17 @@ run_post_checks() {
     return
   fi
 
-  compose_args="--env-file $env_file -f $project_root/compose.yaml"
-  if [ -n "$turn_tls_cert_dir" ]; then
-    compose_args="$compose_args -f $project_root/compose.turn-tls.yaml"
+  set -- --env-file "$env_file" -f "$project_root/compose.yaml"
+  services="postgres backend frontend"
+  if [ "$turn_provider" = "coturn" ]; then
+    services="$services turn"
+  fi
+  if [ "$turn_provider" = "coturn" ] && [ -n "$turn_tls_cert_dir" ]; then
+    set -- "$@" -f "$project_root/compose.turn-tls.yaml"
   fi
 
-  # shellcheck disable=SC2086
-  running_services=$(docker compose $compose_args ps --status running --services 2>/dev/null || true)
-  for svc in postgres backend frontend turn; do
+  running_services=$(docker compose "$@" ps --status running --services 2>/dev/null || true)
+  for svc in $services; do
     if printf '%s\n' "$running_services" | grep -qx "$svc"; then
       ok "Service running: $svc"
     else
@@ -324,14 +348,17 @@ run_post_checks() {
     fail "HTTP /healthz check failed (http://$probe_host:$app_port/healthz)"
   fi
 
-  if http_ok "http://$probe_host:$app_port/readyz"; then
-    ok "HTTP /readyz is ready (http://$probe_host:$app_port/readyz)"
+  if http_ok "http://$probe_host:$app_port/api/readyz"; then
+    ok "HTTP backend /api/readyz is ready (http://$probe_host:$app_port/api/readyz)"
   else
-    fail "HTTP /readyz check failed (http://$probe_host:$app_port/readyz)"
+    fail "HTTP backend /api/readyz check failed (http://$probe_host:$app_port/api/readyz)"
   fi
 
-  # shellcheck disable=SC2086
-  if docker compose $compose_args exec -T turn sh -c 'turnutils_stunclient "$(hostname -i | awk "{print \$1}")" >/dev/null 2>&1'; then
+  if [ "$turn_provider" = "cloudflare" ]; then
+    return
+  fi
+
+  if docker compose "$@" exec -T turn sh -c 'turnutils_stunclient "$(hostname -i | awk "{print \$1}")" >/dev/null 2>&1'; then
     ok "coturn STUN health probe succeeded"
   else
     fail "coturn STUN health probe failed"

@@ -41,6 +41,6 @@ onBeforeUnmount(() => controller.abort());
         <div class="admin-actions"><button class="primary-button" type="submit" :disabled="busy">{{ busy ? '上传中…' : '上传并使用' }}</button><button class="secondary-button" type="button" @click="dialog.close()">{{ busy ? '取消上传' : '取消' }}</button></div>
       </form>
     </template>
-    <div v-else class="empty-state"><CloudUpload :size="36" /><h3>尚未配置 OSS</h3><p>在服务器 .env 中填写 OSS 配置并重启后端，即可直接上传文件。</p><div class="config-keys"><code>OSS_REGION</code><code>OSS_BUCKET</code><code>OSS_ACCESS_KEY_ID</code><code>OSS_ACCESS_KEY_SECRET</code><code>OSS_PUBLIC_URL</code></div></div>
+    <div v-else class="empty-state"><CloudUpload :size="36" /><h3>尚未启用 OSS</h3><p>在「应用设置 → 阿里云 OSS 设置」中配置并启用后，即可上传文件。</p></div>
   </dialog>
 </template>

@@ -32,11 +32,11 @@ function sumPairCounter(pairs, name) {
 export function summarizeVoiceIce(reports) {
   const entries = reports ? [...reports.values()] : [];
   const pairs = entries.filter((report) => report.type === "candidate-pair");
-  const transportPairs = entries.filter((report) => report.type === "transport" && report.selectedCandidatePairId)
-    .map((report) => reports.get(report.selectedCandidatePairId));
-  const transportPair = transportPairs.find((report) => report?.type === "candidate-pair");
+  const transportSelections = entries.filter((report) => report.type === "transport" && report.selectedCandidatePairId);
+  const transportPair = transportSelections.map((report) => reports.get(report.selectedCandidatePairId))
+    .find((report) => report?.type === "candidate-pair" && report.state === "succeeded");
   const nominated = pairs.filter((pair) => pair.state === "succeeded" && pair.nominated);
-  const selectedPair = transportPair || (nominated.length === 1 ? nominated[0] : null);
+  const selectedPair = transportPair || (!transportSelections.length && nominated.length === 1 ? nominated[0] : null);
   const local = selectedPair && reports.get(selectedPair.localCandidateId);
   const remote = selectedPair && reports.get(selectedPair.remoteCandidateId);
   const localType = candidateType(local, "local-candidate");
