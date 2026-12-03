@@ -489,8 +489,8 @@ export function useWatchRoom() {
         hls = controller;
         qualityMode.value = "hls";
         let mediaRecoveries = 0;
-        let crossOriginNotified = false;
         controller.on(Hls.Events.FRAG_LOADED, () => { if (hls === controller) markMediaAvailable(url); });
+        controller.on(Hls.Events.FRAG_BUFFERED, () => { if (hls === controller) handlePlaybackReady(); });
         controller.on(Hls.Events.MANIFEST_PARSED, () => updateQualityLevels(controller));
         controller.on(Hls.Events.LEVELS_UPDATED, () => updateQualityLevels(controller));
         controller.on(Hls.Events.LEVEL_SWITCHED, (_event, data) => {
@@ -498,17 +498,10 @@ export function useWatchRoom() {
           currentQuality.value = data.level;
           selectedQuality.value = controller.autoLevelEnabled ? -1 : controller.manualLevel;
         });
-        hls.on(Hls.Events.ERROR, (_event, data) => {
-          if (hls !== controller) return;
+        controller.on(Hls.Events.ERROR, (_event, data) => {
+          if (hls !== controller || !data.fatal) return;
           const failedUrl = data.url || data.context?.url || data.frag?.url || url;
           const reason = describeHlsError(data, failedUrl, location.origin, navigator.onLine);
-          if (!data.fatal) {
-            if (!crossOriginNotified && ["cors", "cross-origin"].includes(reason.kind)) {
-              crossOriginNotified = true;
-              showToast(reason.message, 5000);
-            }
-            return;
-          }
           if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRecoveries++ < 1) {
             showToast("HLS 解码异常，正在恢复");
             hls?.recoverMediaError();
@@ -779,8 +772,8 @@ export function useWatchRoom() {
       return;
     }
     if (pendingPlaybackBarrier) {
-      showToast("正在等待所有成员缓冲");
-      return;
+      if (pendingPlaybackBarrier.sequence > sequence) return;
+      cancelPlaybackBarrier();
     }
     if (authorityState?.paused && startAlignedPlayback({ position, mediaUrl: mediaUrl.value, mediaTitle: mediaTitle.value })) return;
     beginPlaybackBarrier(position);

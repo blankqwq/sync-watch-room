@@ -368,7 +368,10 @@ watch(accountSignedOut, (value) => {
 });
 const currentMember = computed(() => memberList.value.find((member) => member.id === clientId.value));
 const voiceMemberCount = computed(() => memberList.value.filter((member) => member.voiceEnabled).length);
-const playButtonLabel = computed(() => waitingForPeers.value ? roomHealth.value.label : playerPaused.value ? "播放" : "暂停");
+const playButtonLabel = computed(() => {
+  if (waitingForPeers.value) return canControl.value ? "重试播放" : roomHealth.value.label;
+  return playerPaused.value ? "播放" : "暂停";
+});
 const progressPercent = computed(() => {
   if (!duration.value || !Number.isFinite(duration.value)) return "0%";
   return `${Math.min(100, Math.max(0, (displayedTime.value / duration.value) * 100)).toFixed(2)}%`;

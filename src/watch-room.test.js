@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import Hls, { Fragment } from "hls.js";
 import { createRenderer } from "vue";
 import { useWatchRoom } from "./composables/useWatchRoom.js";
+import { clearMediaFailure, markMediaAvailable } from "./media-availability.js";
 
 class RoomSocket extends EventTarget {
   static OPEN = 1;
@@ -94,6 +96,7 @@ function mountRoom(context, { origin = "https://watch.example.com", cryptoApi = 
     history: { replaceState() {} },
     localStorage: { getItem: (key) => key === "watch-noise-suppression" ? "false" : null, setItem() {} },
     WebSocket: RoomSocket,
+    HTMLMediaElement: { HAVE_FUTURE_DATA: 3 },
     AudioContext: AudioContextMock,
     RTCPeerConnection: PeerConnection,
   };
@@ -137,6 +140,69 @@ function reportVoice(socket, peerId, voiceId, muted = false) {
 }
 
 const cloudflareStun = { urls: ["stun:stun.cloudflare.com:3478"] };
+async function joinPlaybackRoom(context, mediaUrl) {
+  const room = mountRoom(context);
+  const video = {
+    currentTime: 0, duration: 30, paused: true, readyState: 3, bufferEnd: 0.5,
+    get buffered() { return { length: 1, start: () => 0, end: () => this.bufferEnd }; },
+    pause() { this.paused = true; },
+    canPlayType() { return ""; },
+    load() {},
+    removeAttribute() {},
+  };
+  room.videoElement.value = video;
+  const now = Date.now();
+  const socket = await joinTestRoom(room, "bob", {
+    members: [{ id: "bob", name: "Bob" }],
+    state: { mediaUrl, paused: true, position: 0, sequence: 0, serverTime: now, executeAt: now },
+  });
+  const commands = () => socket.sent.filter(({ type }) => type === "sync-command").map(({ command }) => command);
+  return { room, video, socket, commands };
+}
+
+test("a recovered HLS fragment resumes the playback request without a browser readiness event", async (context) => {
+  const url = "https://media.example.com/recover.m3u8";
+  markMediaAvailable(url);
+  context.after(() => clearMediaFailure(url));
+  let onAttach;
+  const attached = new Promise((resolve) => { onAttach = resolve; });
+  context.mock.method(Hls, "isSupported", () => true);
+  context.mock.method(Hls.prototype, "loadSource", () => {});
+  context.mock.method(Hls.prototype, "attachMedia", function () { onAttach(this); });
+  const { room, video, socket, commands } = await joinPlaybackRoom(context, url);
+  const controller = await attached;
+  const frag = new Fragment("main", url);
+  controller.trigger(Hls.Events.ERROR, { type: Hls.ErrorTypes.NETWORK_ERROR, fatal: false, url, error: new Error("Blocked by CORS") });
+  assert.equal(room.toastVisible.value, false);
+
+  room.togglePlay();
+  assert.equal(room.waitingForPeers.value, true);
+  socket.receive({ type: "sync-command", command: commands()[0] });
+  controller.trigger(Hls.Events.FRAG_BUFFERED, { frag });
+  assert.deepEqual(commands().map(({ paused }) => paused), [true]);
+
+  video.bufferEnd = 5;
+  controller.trigger(Hls.Events.FRAG_BUFFERED, { frag });
+  assert.deepEqual(commands().map(({ paused }) => paused), [true, false]);
+  assert.equal(room.waitingForPeers.value, false);
+});
+
+test("the host can retry playback from the current position while waiting for alignment", async (context) => {
+  const { room, video, socket, commands } = await joinPlaybackRoom(context, "https://media.example.com/clip.mp4");
+  room.togglePlay();
+  room.togglePlay();
+  assert.equal(commands().length, 1);
+  socket.receive({ type: "sync-command", command: commands()[0] });
+  video.currentTime = 2;
+  video.bufferEnd = 5;
+  room.handlePlaybackReady();
+  assert.equal(room.waitingForPeers.value, true);
+
+  room.togglePlay();
+  assert.deepEqual(commands().map(({ paused, position }) => [paused, position]), [[true, 0], [false, 2]]);
+  assert.equal(room.waitingForPeers.value, false);
+});
+
 const cloudflareIce = (username) => [cloudflareStun, { urls: ["turns:turn.cloudflare.com:443?transport=tcp"], username, credential: "temporary" }];
 
 test("the first Cloudflare voice offers share a credential refresh and advertise expiry", async (context) => {
